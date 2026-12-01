@@ -1,6 +1,13 @@
+
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { createClient } from "@/utils/supabase/client";
 
 type NotificationCategory =
@@ -85,7 +92,10 @@ const CATEGORY_META: Record<
 
 function relativeTime(value: string) {
   const date = new Date(value);
-  const seconds = Math.floor((Date.now() - date.getTime()) / 1000);
+  const seconds = Math.max(
+    0,
+    Math.floor((Date.now() - date.getTime()) / 1000)
+  );
 
   if (seconds < 60) return "Just now";
   if (seconds < 3600) return `${Math.floor(seconds / 60)} min ago`;
@@ -103,7 +113,12 @@ function groupLabel(value: string) {
   const date = new Date(value);
   const now = new Date();
 
-  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const today = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate()
+  );
+
   const yesterday = new Date(today);
   yesterday.setDate(yesterday.getDate() - 1);
 
@@ -127,6 +142,9 @@ function groupLabel(value: string) {
 export default function NotificationsPage() {
   const supabase = useMemo(() => createClient(), []);
 
+  const userIdRef = useRef("");
+  const organisationIdRef = useRef("");
+
   const [userId, setUserId] = useState("");
   const [organisationId, setOrganisationId] = useState("");
   const [notifications, setNotifications] = useState<NotificationItem[]>([]);
@@ -139,12 +157,8 @@ export default function NotificationsPage() {
   const [search, setSearch] = useState("");
 
   const loadNotifications = useCallback(
-    async (uid?: string, orgId?: string) => {
-      const currentUserId = uid || userId;
-      const currentOrganisationId =
-        orgId !== undefined ? orgId : organisationId;
-
-      if (!currentUserId) {
+    async (uid: string, orgId: string) => {
+      if (!uid) {
         setNotifications([]);
         setLoading(false);
         return;
@@ -158,13 +172,13 @@ export default function NotificationsPage() {
         .select(
           "id, recipient_user_id, organisation_id, actor_user_id, category, title, body, action_url, entity_type, entity_id, is_read, read_at, created_at"
         )
-        .eq("recipient_user_id", currentUserId)
+        .eq("recipient_user_id", uid)
         .order("created_at", { ascending: false })
         .limit(200);
 
-      if (currentOrganisationId) {
+      if (orgId) {
         query = query.or(
-          `organisation_id.eq.${currentOrganisationId},organisation_id.is.null`
+          `organisation_id.eq.${orgId},organisation_id.is.null`
         );
       } else {
         query = query.is("organisation_id", null);
@@ -181,12 +195,12 @@ export default function NotificationsPage() {
 
       setLoading(false);
     },
-    [organisationId, supabase, userId]
+    [supabase]
   );
 
   useEffect(() => {
-    let channel: ReturnType<typeof supabase.channel> | null = null;
     let active = true;
+    let channel: ReturnType<typeof supabase.channel> | null = null;
 
     const initialise = async () => {
       const { data, error: authError } = await supabase.auth.getUser();
@@ -203,8 +217,12 @@ export default function NotificationsPage() {
       const orgId =
         localStorage.getItem("talvorah_organisation_id") ?? "";
 
+      userIdRef.current = uid;
+      organisationIdRef.current = orgId;
+
       setUserId(uid);
       setOrganisationId(orgId);
+
       await loadNotifications(uid, orgId);
 
       if (!active) return;
@@ -220,7 +238,12 @@ export default function NotificationsPage() {
             filter: `recipient_user_id=eq.${uid}`,
           },
           () => {
-            loadNotifications(uid, orgId);
+            if (active) {
+              loadNotifications(
+                userIdRef.current,
+                organisationIdRef.current
+              );
+            }
           }
         )
         .subscribe();
@@ -229,8 +252,13 @@ export default function NotificationsPage() {
     const handleOrganisationChange = () => {
       const orgId =
         localStorage.getItem("talvorah_organisation_id") ?? "";
+
+      organisationIdRef.current = orgId;
       setOrganisationId(orgId);
-      loadNotifications(userId, orgId);
+
+      if (userIdRef.current) {
+        loadNotifications(userIdRef.current, orgId);
+      }
     };
 
     initialise();
@@ -243,6 +271,7 @@ export default function NotificationsPage() {
 
     return () => {
       active = false;
+
       window.removeEventListener(
         "talvorah:organisation-changed",
         handleOrganisationChange
@@ -253,9 +282,12 @@ export default function NotificationsPage() {
         supabase.removeChannel(channel);
       }
     };
-  }, [loadNotifications, supabase, userId]);
+  }, [loadNotifications, supabase]);
 
-  const unreadCount = notifications.filter((item) => !item.is_read).length;
+  const unreadCount = notifications.filter(
+    (item) => !item.is_read
+  ).length;
+
   const readCount = notifications.length - unreadCount;
 
   const filteredNotifications = useMemo(() => {
@@ -268,7 +300,8 @@ export default function NotificationsPage() {
         (filter === "read" && item.is_read);
 
       const matchesCategory =
-        categoryFilter === "all" || item.category === categoryFilter;
+        categoryFilter === "all" ||
+        item.category === categoryFilter;
 
       const matchesSearch =
         !term ||
@@ -285,6 +318,7 @@ export default function NotificationsPage() {
     filteredNotifications.forEach((item) => {
       const label = groupLabel(item.created_at);
       const existing = groups.get(label) ?? [];
+
       existing.push(item);
       groups.set(label, existing);
     });
@@ -293,43 +327,9 @@ export default function NotificationsPage() {
   }, [filteredNotifications]);
 
   async function markAsRead(item: NotificationItem) {
-    if (item.is_read || busyId) return;
+    if (item.is_read || busyId) return false;
 
     setBusyId(item.id);
-    setError("");
-
-    const { error: updateError } = await supabase
-      .from("notifications")
-      .update({
-        is_read: true,
-        read_at: new Date().toISOString(),
-      })
-      .eq("id", item.id)
-      .eq("recipient_user_id", userId);
-
-    if (updateError) {
-      setError(updateError.message);
-    } else {
-      setNotifications((previous) =>
-        previous.map((notification) =>
-          notification.id === item.id
-            ? {
-                ...notification,
-                is_read: true,
-                read_at: new Date().toISOString(),
-              }
-            : notification
-        )
-      );
-    }
-
-    setBusyId("");
-  }
-
-  async function markAllAsRead() {
-    if (!userId || unreadCount === 0 || markingAll) return;
-
-    setMarkingAll(true);
     setError("");
 
     const now = new Date().toISOString();
@@ -340,8 +340,57 @@ export default function NotificationsPage() {
         is_read: true,
         read_at: now,
       })
+      .eq("id", item.id)
+      .eq("recipient_user_id", userId);
+
+    if (updateError) {
+      setError(updateError.message);
+      setBusyId("");
+      return false;
+    }
+
+    setNotifications((previous) =>
+      previous.map((notification) =>
+        notification.id === item.id
+          ? {
+              ...notification,
+              is_read: true,
+              read_at: now,
+            }
+          : notification
+      )
+    );
+
+    setBusyId("");
+    return true;
+  }
+
+  async function markAllAsRead() {
+    if (!userId || unreadCount === 0 || markingAll) return;
+
+    setMarkingAll(true);
+    setError("");
+
+    const now = new Date().toISOString();
+
+    let query = supabase
+      .from("notifications")
+      .update({
+        is_read: true,
+        read_at: now,
+      })
       .eq("recipient_user_id", userId)
       .eq("is_read", false);
+
+    if (organisationId) {
+      query = query.or(
+        `organisation_id.eq.${organisationId},organisation_id.is.null`
+      );
+    } else {
+      query = query.is("organisation_id", null);
+    }
+
+    const { error: updateError } = await query;
 
     if (updateError) {
       setError(updateError.message);
@@ -360,11 +409,18 @@ export default function NotificationsPage() {
 
   async function openNotification(item: NotificationItem) {
     if (!item.is_read) {
-      await markAsRead(item);
+      const updated = await markAsRead(item);
+      if (!updated) return;
     }
 
     if (item.action_url) {
-      window.location.href = item.action_url;
+      // Only navigate to a local workspace path.
+      if (
+        item.action_url.startsWith("/") &&
+        !item.action_url.startsWith("//")
+      ) {
+        window.location.assign(item.action_url);
+      }
     }
   }
 
@@ -401,7 +457,9 @@ export default function NotificationsPage() {
 
         <div className="mb-6 grid grid-cols-1 gap-4 sm:grid-cols-3">
           <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-            <p className="text-sm text-slate-500">Total notifications</p>
+            <p className="text-sm text-slate-500">
+              Total notifications
+            </p>
             <p className="mt-2 text-3xl font-bold text-slate-900">
               {notifications.length}
             </p>
@@ -449,7 +507,9 @@ export default function NotificationsPage() {
             <div className="flex flex-col gap-2 sm:flex-row">
               <select
                 value={categoryFilter}
-                onChange={(event) => setCategoryFilter(event.target.value)}
+                onChange={(event) =>
+                  setCategoryFilter(event.target.value)
+                }
                 className="rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm outline-none focus:border-emerald-500"
               >
                 <option value="all">All categories</option>
@@ -507,7 +567,9 @@ export default function NotificationsPage() {
                         <div
                           key={item.id}
                           className={`flex gap-4 px-5 py-5 transition hover:bg-slate-50 ${
-                            !item.is_read ? "bg-emerald-50/30" : "bg-white"
+                            !item.is_read
+                              ? "bg-emerald-50/30"
+                              : "bg-white"
                           }`}
                         >
                           <div
@@ -540,14 +602,17 @@ export default function NotificationsPage() {
                               <span>{meta.label}</span>
                               <span>•</span>
                               <span>{relativeTime(item.created_at)}</span>
-                              {item.action_url && (
-                                <>
-                                  <span>•</span>
-                                  <span className="font-medium text-emerald-700">
-                                    View details →
-                                  </span>
-                                </>
-                              )}
+
+                              {item.action_url &&
+                                item.action_url.startsWith("/") &&
+                                !item.action_url.startsWith("//") && (
+                                  <>
+                                    <span>•</span>
+                                    <span className="font-medium text-emerald-700">
+                                      View details →
+                                    </span>
+                                  </>
+                                )}
                             </div>
                           </button>
 

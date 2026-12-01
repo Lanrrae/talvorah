@@ -6,17 +6,26 @@ import type { FormEvent } from "react";
 import OrganisationSwitcher from "@/components/OrganisationSwitcher";
 import { createClient } from "@/utils/supabase/client";
 
+type TaskStatus =
+  | "todo"
+  | "in_progress"
+  | "review"
+  | "completed"
+  | "cancelled";
+
+type TaskPriority = "low" | "medium" | "high" | "urgent";
+
 type Task = {
   id: string;
   organisation_id: string;
   project_id: string | null;
-  department_id: string;
+  department_id: string | null;
   title: string;
   description: string | null;
-  assigned_to_member_id: string;
-  created_by_member_id: string;
-  priority: string;
-  status: string;
+  assigned_to_member_id: string | null;
+  created_by_member_id: string | null;
+  priority: TaskPriority;
+  status: TaskStatus;
   due_date: string | null;
   visibility: "public" | "private";
   created_at?: string;
@@ -35,8 +44,20 @@ type Member = {
   status: string;
 };
 
-const STATUSES = ["Pending", "In Progress", "Completed"];
-const PRIORITIES = ["Low", "Medium", "High"];
+const STATUSES: { value: TaskStatus; label: string }[] = [
+  { value: "todo", label: "To Do" },
+  { value: "in_progress", label: "In Progress" },
+  { value: "review", label: "In Review" },
+  { value: "completed", label: "Completed" },
+  { value: "cancelled", label: "Cancelled" },
+];
+
+const PRIORITIES: { value: TaskPriority; label: string }[] = [
+  { value: "low", label: "Low" },
+  { value: "medium", label: "Medium" },
+  { value: "high", label: "High" },
+  { value: "urgent", label: "Urgent" },
+];
 
 export default function TasksPage() {
   const supabase = useMemo(() => createClient(), []);
@@ -55,7 +76,7 @@ export default function TasksPage() {
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
 
-  const [filter, setFilter] = useState("All");
+  const [filter, setFilter] = useState("all");
   const [search, setSearch] = useState("");
   const [showCreate, setShowCreate] = useState(false);
 
@@ -63,23 +84,30 @@ export default function TasksPage() {
   const [description, setDescription] = useState("");
   const [departmentId, setDepartmentId] = useState("");
   const [assignedTo, setAssignedTo] = useState("");
-  const [priority, setPriority] = useState("Medium");
+  const [priority, setPriority] = useState<TaskPriority>("medium");
   const [dueDate, setDueDate] = useState("");
-  const [visibility, setVisibility] = useState<"public" | "private">("public");
+  const [visibility, setVisibility] =
+    useState<"public" | "private">("public");
 
-  const isOrganisationAdmin =
-    myRole === "organisation_admin" || myRole === "super_admin";
+  const isOrganisationAdmin = myRole === "organisation_admin";
 
-  const isDepartmentHead = (id: string) =>
-    departments.some(
-      (department) =>
-        department.id === id && department.head_member_id === myMemberId
-    );
+  const isDepartmentHead = useCallback(
+    (id: string) =>
+      departments.some(
+        (department) =>
+          department.id === id &&
+          department.head_member_id === myMemberId
+      ),
+    [departments, myMemberId]
+  );
 
-  const canCreateInDepartment = (id: string) =>
-    isOrganisationAdmin || isDepartmentHead(id);
+  const canCreateInDepartment = useCallback(
+    (id: string) => isOrganisationAdmin || isDepartmentHead(id),
+    [isOrganisationAdmin, isDepartmentHead]
+  );
 
-  const canCreate = isOrganisationAdmin || isDepartmentHead(myDepartmentId);
+  const canCreate =
+    isOrganisationAdmin || isDepartmentHead(myDepartmentId);
 
   const loadData = useCallback(async () => {
     const activeOrganisation =
@@ -124,7 +152,9 @@ export default function TasksPage() {
       if (membershipError) throw membershipError;
 
       if (!membershipData) {
-        throw new Error("You do not have active access to this organisation.");
+        throw new Error(
+          "You do not have active access to this organisation."
+        );
       }
 
       setMyMemberId(membershipData.id);
@@ -159,10 +189,11 @@ export default function TasksPage() {
       if (departmentError) throw departmentError;
       if (memberError) throw memberError;
 
+      // Supabase RLS is responsible for filtering private/public visibility.
+      // Do not replace this with a client-side-only security filter.
       setTasks((taskData || []) as Task[]);
       setDepartments((departmentData || []) as Department[]);
       setMembers((memberData || []) as Member[]);
-
       setDepartmentId(membershipData.department_id || "");
     } catch (err) {
       console.error("Tasks loading error:", err);
@@ -201,22 +232,23 @@ export default function TasksPage() {
     };
   }, [loadData]);
 
-  const departmentName = (id: string) =>
+  const departmentName = (id: string | null) =>
     departments.find((department) => department.id === id)?.name ||
     "Department";
 
   const memberLabel = (member: Member) =>
-    `${departmentName(member.department_id || "")} — ${member.id.slice(0, 8)}`;
+    `${departmentName(member.department_id)} — ${member.id.slice(0, 8)}`;
 
   const filteredTasks = tasks.filter((task) => {
-    const matchesFilter = filter === "All" || task.status === filter;
+    const matchesFilter =
+      filter === "all" || task.status === filter;
+
+    const query = search.toLowerCase();
 
     const matchesSearch =
-      task.title.toLowerCase().includes(search.toLowerCase()) ||
-      (task.description || "").toLowerCase().includes(search.toLowerCase()) ||
-      departmentName(task.department_id)
-        .toLowerCase()
-        .includes(search.toLowerCase());
+      task.title.toLowerCase().includes(query) ||
+      (task.description || "").toLowerCase().includes(query) ||
+      departmentName(task.department_id).toLowerCase().includes(query);
 
     return matchesFilter && matchesSearch;
   });
@@ -252,6 +284,7 @@ export default function TasksPage() {
         source: "tasks",
         department_id: task.department_id,
         assigned_to_member_id: task.assigned_to_member_id,
+        visibility: task.visibility,
       },
     });
 
@@ -274,14 +307,23 @@ export default function TasksPage() {
     }
 
     if (!canCreateInDepartment(departmentId)) {
-      setError("Only an organisation administrator or the relevant Department Head can assign tasks to this department.");
+      setError(
+        "Only an organisation administrator or the relevant Department Head can assign tasks to this department."
+      );
       return;
     }
 
-    const selectedMember = members.find((member) => member.id === assignedTo);
+    const selectedMember = members.find(
+      (member) => member.id === assignedTo
+    );
 
-    if (!selectedMember || selectedMember.department_id !== departmentId) {
-      setError("The selected employee must belong to the task department.");
+    if (
+      !selectedMember ||
+      selectedMember.department_id !== departmentId
+    ) {
+      setError(
+        "The selected employee must belong to the task department."
+      );
       return;
     }
 
@@ -298,7 +340,7 @@ export default function TasksPage() {
           assigned_to_member_id: assignedTo,
           created_by_member_id: myMemberId,
           priority,
-          status: "Pending",
+          status: "todo",
           due_date: dueDate || null,
           visibility,
         })
@@ -332,7 +374,7 @@ export default function TasksPage() {
       setTitle("");
       setDescription("");
       setAssignedTo("");
-      setPriority("Medium");
+      setPriority("medium");
       setDueDate("");
       setVisibility("public");
 
@@ -353,11 +395,26 @@ export default function TasksPage() {
     }
   }
 
+  function canUpdateTask(task: Task) {
+    // The assigned employee can update status.
+    // HODs and organisation administrators supervise but cannot
+    // change an employee's task status through this interface.
+    return (
+      !!myMemberId &&
+      task.assigned_to_member_id === myMemberId
+    );
+  }
+
   async function updateStatus(task: Task, newStatus: string) {
     if (task.status === newStatus || saving) return;
 
     if (!canUpdateTask(task)) {
-      setError("You are not authorised to update this task.");
+      setError("Only the assigned employee can update this task.");
+      return;
+    }
+
+    if (!STATUSES.some((item) => item.value === newStatus)) {
+      setError("Invalid task status.");
       return;
     }
 
@@ -368,26 +425,36 @@ export default function TasksPage() {
     const previousStatus = task.status;
 
     try {
-      const { error: updateError } = await supabase
+      const { data, error: updateError } = await supabase
         .from("tasks")
         .update({ status: newStatus })
         .eq("id", task.id)
-        .eq("organisation_id", organisationId);
+        .eq("organisation_id", organisationId)
+        .select("*")
+        .maybeSingle();
 
       if (updateError) throw updateError;
+
+      if (!data) {
+        throw new Error(
+          "The task was not updated. You may no longer have permission to change it."
+        );
+      }
+
+      const updatedTask = data as Task;
 
       const auditSaved = await writeTaskAudit({
         action: "task_status_changed",
         title: "Task status changed",
         description: `The status of "${task.title}" changed from ${previousStatus} to ${newStatus}.`,
-        task,
+        task: updatedTask,
         beforeData: { status: previousStatus },
         afterData: { status: newStatus },
       });
 
       setTasks((current) =>
         current.map((item) =>
-          item.id === task.id ? { ...item, status: newStatus } : item
+          item.id === task.id ? updatedTask : item
         )
       );
 
@@ -406,33 +473,42 @@ export default function TasksPage() {
     }
   }
 
-  function canUpdateTask(task: Task) {
-    return (
-      task.assigned_to_member_id === myMemberId ||
-      isOrganisationAdmin ||
-      isDepartmentHead(task.department_id)
-    );
-  }
-
   function statusStyle(status: string) {
-    if (status === "Completed") return "bg-green-100 text-green-700";
-    if (status === "In Progress") return "bg-blue-100 text-blue-700";
+    if (status === "completed") return "bg-green-100 text-green-700";
+    if (status === "in_progress") return "bg-blue-100 text-blue-700";
+    if (status === "review") return "bg-purple-100 text-purple-700";
+    if (status === "cancelled") return "bg-slate-200 text-slate-600";
     return "bg-amber-100 text-amber-700";
   }
 
   function priorityStyle(value: string) {
-    if (value === "High") return "text-red-600";
-    if (value === "Medium") return "text-amber-600";
+    if (value === "urgent") return "text-red-700";
+    if (value === "high") return "text-red-600";
+    if (value === "medium") return "text-amber-600";
     return "text-slate-500";
+  }
+
+  function statusLabel(status: string) {
+    return (
+      STATUSES.find((item) => item.value === status)?.label || status
+    );
+  }
+
+  function priorityLabel(value: string) {
+    return (
+      PRIORITIES.find((item) => item.value === value)?.label || value
+    );
   }
 
   const totalTasks = tasks.length;
   const inProgress = tasks.filter(
-    (task) => task.status === "In Progress"
+    (task) => task.status === "in_progress"
   ).length;
-  const pending = tasks.filter((task) => task.status === "Pending").length;
+  const pending = tasks.filter(
+    (task) => task.status === "todo"
+  ).length;
   const completed = tasks.filter(
-    (task) => task.status === "Completed"
+    (task) => task.status === "completed"
   ).length;
 
   return (
@@ -455,7 +531,7 @@ export default function TasksPage() {
             ["Projects", "/dashboard/projects"],
             ["Messages", "/dashboard/messages"],
             ["Calendar", "/dashboard/calendar"],
-            ["Team Members", "/dashboard/team"],
+            ["Team Members", "/dashboard/employees"],
             ["Documents", "/dashboard/documents"],
           ].map(([label, href]) => (
             <a
@@ -517,7 +593,7 @@ export default function TasksPage() {
           {[
             ["Total Tasks", totalTasks],
             ["In Progress", inProgress],
-            ["Pending", pending],
+            ["To Do", pending],
             ["Completed", completed],
           ].map(([label, value]) => (
             <div
@@ -535,9 +611,11 @@ export default function TasksPage() {
         <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm md:p-7">
           <div className="mb-6 flex flex-col justify-between gap-4 lg:flex-row lg:items-center">
             <div>
-              <h3 className="text-xl font-bold text-slate-900">Task List</h3>
+              <h3 className="text-xl font-bold text-slate-900">
+                Task List
+              </h3>
               <p className="mt-1 text-xs text-slate-500">
-                Tasks shown here are limited by your organisation and database access permissions.
+                Your task list is filtered by your organisation's database permissions.
               </p>
             </div>
 
@@ -550,17 +628,20 @@ export default function TasksPage() {
           </div>
 
           <div className="mb-6 flex flex-wrap gap-2">
-            {["All", ...STATUSES].map((item) => (
+            {[
+              { value: "all", label: "All" },
+              ...STATUSES,
+            ].map((item) => (
               <button
-                key={item}
-                onClick={() => setFilter(item)}
+                key={item.value}
+                onClick={() => setFilter(item.value)}
                 className={`rounded-lg px-4 py-2 text-sm font-medium transition ${
-                  filter === item
+                  filter === item.value
                     ? "bg-green-600 text-white"
                     : "bg-slate-100 text-slate-600 hover:bg-slate-200"
                 }`}
               >
-                {item}
+                {item.label}
               </button>
             ))}
           </div>
@@ -571,7 +652,9 @@ export default function TasksPage() {
             </div>
           ) : filteredTasks.length === 0 ? (
             <div className="py-16 text-center">
-              <p className="font-medium text-slate-700">No tasks found</p>
+              <p className="font-medium text-slate-700">
+                No tasks found
+              </p>
               <p className="mt-1 text-sm text-slate-500">
                 Tasks assigned to you or visible to your department will appear here.
               </p>
@@ -589,6 +672,7 @@ export default function TasksPage() {
                     <th className="pb-4 font-semibold">Status</th>
                   </tr>
                 </thead>
+
                 <tbody>
                   {filteredTasks.map((task) => (
                     <tr
@@ -619,7 +703,7 @@ export default function TasksPage() {
                       <td
                         className={`py-5 pr-4 font-semibold ${priorityStyle(task.priority)}`}
                       >
-                        {task.priority}
+                        {priorityLabel(task.priority)}
                       </td>
 
                       <td className="py-5 pr-4 text-slate-500">
@@ -641,8 +725,11 @@ export default function TasksPage() {
                             className={`rounded-lg border-0 px-3 py-2 text-xs font-semibold outline-none ${statusStyle(task.status)}`}
                           >
                             {STATUSES.map((status) => (
-                              <option key={status} value={status}>
-                                {status}
+                              <option
+                                key={status.value}
+                                value={status.value}
+                              >
+                                {status.label}
                               </option>
                             ))}
                           </select>
@@ -650,7 +737,7 @@ export default function TasksPage() {
                           <span
                             className={`rounded-lg px-3 py-2 text-xs font-semibold ${statusStyle(task.status)}`}
                           >
-                            {task.status}
+                            {statusLabel(task.status)}
                           </span>
                         )}
                       </td>
@@ -771,12 +858,14 @@ export default function TasksPage() {
                   </label>
                   <select
                     value={priority}
-                    onChange={(event) => setPriority(event.target.value)}
+                    onChange={(event) =>
+                      setPriority(event.target.value as TaskPriority)
+                    }
                     className="w-full rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm outline-none focus:border-green-500"
                   >
                     {PRIORITIES.map((item) => (
-                      <option key={item} value={item}>
-                        {item}
+                      <option key={item.value} value={item.value}>
+                        {item.label}
                       </option>
                     ))}
                   </select>
@@ -820,7 +909,8 @@ export default function TasksPage() {
                       Public
                     </span>
                     <p className="mt-1 pl-6 text-xs text-slate-500">
-                      Visible to members of the task department.
+                      Visible to active members of the task department.
+                      Only the assigned employee can update its status.
                     </p>
                   </label>
 
@@ -843,7 +933,8 @@ export default function TasksPage() {
                       Private
                     </span>
                     <p className="mt-1 pl-6 text-xs text-slate-500">
-                      Visible to the assignee and authorised supervisors.
+                      Visible only to the assigned employee and authorised
+                      supervisors.
                     </p>
                   </label>
                 </div>

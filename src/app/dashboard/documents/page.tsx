@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createClient } from "@/utils/supabase/client";
 
 type Folder = {
@@ -101,6 +101,9 @@ export default function DocumentsPage() {
   const [userId, setUserId] = useState("");
   const [organisationId, setOrganisationId] = useState("");
 
+  const userIdRef = useRef("");
+  const organisationIdRef = useRef("");
+
   const [folders, setFolders] = useState<Folder[]>([]);
   const [documents, setDocuments] = useState<DocumentItem[]>([]);
   const [departments, setDepartments] = useState<Department[]>([]);
@@ -135,10 +138,12 @@ export default function DocumentsPage() {
   const [versions, setVersions] = useState<DocumentVersion[]>([]);
   const [loadingVersions, setLoadingVersions] = useState(false);
 
+  // Explicit arguments prevent loadData from depending on changing state.
+  // This keeps the initialisation effect from repeatedly firing.
   const loadData = useCallback(
     async (uid?: string, orgId?: string) => {
-      const currentUserId = uid ?? userId;
-      const currentOrganisationId = orgId ?? organisationId;
+      const currentUserId = uid ?? userIdRef.current;
+      const currentOrganisationId = orgId ?? organisationIdRef.current;
 
       if (!currentUserId || !currentOrganisationId) {
         setFolders([]);
@@ -197,9 +202,10 @@ export default function DocumentsPage() {
 
       setLoading(false);
     },
-    [organisationId, supabase, userId]
+    [supabase]
   );
 
+  // Initialise once and listen for organisation switches.
   useEffect(() => {
     let active = true;
 
@@ -218,17 +224,36 @@ export default function DocumentsPage() {
       const orgId =
         localStorage.getItem("talvorah_organisation_id") ?? "";
 
+      userIdRef.current = uid;
+      organisationIdRef.current = orgId;
+
       setUserId(uid);
       setOrganisationId(orgId);
+
       await loadData(uid, orgId);
     };
 
-    const handleOrganisationChange = () => {
+    const handleOrganisationChange = async () => {
       const orgId =
         localStorage.getItem("talvorah_organisation_id") ?? "";
+
+      let uid = userIdRef.current;
+
+      if (!uid) {
+        const { data: authData } = await supabase.auth.getUser();
+        uid = authData.user?.id ?? "";
+      }
+
+      if (!active) return;
+
+      userIdRef.current = uid;
+      organisationIdRef.current = orgId;
+
+      setUserId(uid);
       setOrganisationId(orgId);
       setSelectedFolderId("all");
-      loadData(userId, orgId);
+
+      await loadData(uid, orgId);
     };
 
     initialise();
@@ -237,17 +262,20 @@ export default function DocumentsPage() {
       "talvorah:organisation-changed",
       handleOrganisationChange
     );
+
     window.addEventListener("storage", handleOrganisationChange);
 
     return () => {
       active = false;
+
       window.removeEventListener(
         "talvorah:organisation-changed",
         handleOrganisationChange
       );
+
       window.removeEventListener("storage", handleOrganisationChange);
     };
-  }, [loadData, supabase, userId]);
+  }, [loadData, supabase]);
 
   const activeDocuments = documents.filter(
     (document) => document.status === "active"
@@ -306,6 +334,7 @@ export default function DocumentsPage() {
 
   async function createFolder(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+
     setError("");
     setSuccess("");
 
@@ -341,12 +370,15 @@ export default function DocumentsPage() {
     setSuccess("Folder created.");
     setSaving(false);
     setShowFolderForm(false);
+
     resetFolderForm();
+
     await loadData();
   }
 
   async function uploadDocument(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
+
     setError("");
     setSuccess("");
 
@@ -368,10 +400,12 @@ export default function DocumentsPage() {
     setSaving(true);
 
     const documentId = crypto.randomUUID();
+
     const safeFileName = selectedFile.name.replace(
       /[^a-zA-Z0-9._-]/g,
       "_"
     );
+
     const filePath = `${documentId}/${safeFileName}`;
 
     // Create the document row first so storage policies can verify
@@ -436,11 +470,10 @@ export default function DocumentsPage() {
       });
 
     if (versionError) {
-      // The original document and uploaded file remain available.
-      // Report the version-history issue rather than deleting the file.
       setError(
         `Document uploaded, but version history could not be recorded: ${versionError.message}`
       );
+
       setSaving(false);
       await loadData();
       return;
@@ -449,7 +482,9 @@ export default function DocumentsPage() {
     setSuccess("Document uploaded successfully.");
     setSaving(false);
     setShowUpload(false);
+
     resetUploadForm();
+
     await loadData();
   }
 
@@ -519,6 +554,7 @@ export default function DocumentsPage() {
 
     setSuccess("Document archived.");
     setSelectedDocument(null);
+
     await loadData();
   }
 
@@ -541,6 +577,7 @@ export default function DocumentsPage() {
 
     setSuccess("Document restored.");
     setSelectedDocument(null);
+
     await loadData();
   }
 
@@ -613,9 +650,11 @@ export default function DocumentsPage() {
             <p className="mb-2 text-sm font-medium text-emerald-700">
               Talvorah Workspace
             </p>
+
             <h1 className="text-3xl font-bold tracking-tight text-slate-900">
               Documents
             </h1>
+
             <p className="mt-2 text-sm text-slate-500">
               Store, organise and access your workspace files.
             </p>
@@ -723,11 +762,13 @@ export default function DocumentsPage() {
                 >
                   <span className="w-5 text-center">{icon}</span>
                   <span className="flex-1">{label}</span>
+
                   {value === "starred" && (
                     <span className="text-xs text-slate-400">
                       {starredCount}
                     </span>
                   )}
+
                   {value === "archived" && (
                     <span className="text-xs text-slate-400">
                       {archivedCount}
@@ -741,6 +782,7 @@ export default function DocumentsPage() {
               <h3 className="text-xs font-semibold uppercase tracking-wide text-slate-400">
                 Folders
               </h3>
+
               <button
                 onClick={openFolderDialog}
                 className="rounded-md px-2 py-1 text-lg text-emerald-700 hover:bg-emerald-50"
@@ -829,12 +871,15 @@ export default function DocumentsPage() {
                 <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-emerald-50 text-2xl text-emerald-700">
                   ▣
                 </div>
+
                 <h3 className="text-lg font-semibold text-slate-900">
                   No documents found
                 </h3>
+
                 <p className="mt-2 text-sm text-slate-500">
                   Upload a document or choose another folder.
                 </p>
+
                 <button
                   onClick={openUploadDialog}
                   className="mt-5 rounded-xl bg-emerald-600 px-5 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700"
@@ -862,9 +907,11 @@ export default function DocumentsPage() {
                           <p className="truncate text-sm font-semibold text-slate-900">
                             {document.title}
                           </p>
+
                           {document.is_starred && (
                             <span className="text-amber-500">★</span>
                           )}
+
                           {document.status === "archived" && (
                             <span className="rounded-full bg-slate-100 px-2 py-0.5 text-[10px] font-semibold text-slate-500">
                               Archived
@@ -935,6 +982,7 @@ export default function DocumentsPage() {
                     Organise your workspace documents.
                   </p>
                 </div>
+
                 <button
                   onClick={() => setShowFolderForm(false)}
                   className="rounded-lg px-3 py-2 text-slate-500 hover:bg-slate-100"
@@ -978,6 +1026,7 @@ export default function DocumentsPage() {
                     className={inputClass}
                   >
                     <option value="">Main library</option>
+
                     {folders.map((folder) => (
                       <option key={folder.id} value={folder.id}>
                         {folder.name}
@@ -994,6 +1043,7 @@ export default function DocumentsPage() {
                   >
                     Cancel
                   </button>
+
                   <button
                     type="submit"
                     disabled={saving}
@@ -1019,6 +1069,7 @@ export default function DocumentsPage() {
                     Add a file to your organisation library.
                   </p>
                 </div>
+
                 <button
                   onClick={() => setShowUpload(false)}
                   className="rounded-lg px-3 py-2 text-slate-500 hover:bg-slate-100"
@@ -1064,6 +1115,7 @@ export default function DocumentsPage() {
                     }
                     className={inputClass}
                   />
+
                   {selectedFile && (
                     <p className="mt-2 text-xs text-slate-500">
                       {selectedFile.name} · {formatBytes(selectedFile.size)}
@@ -1082,6 +1134,7 @@ export default function DocumentsPage() {
                       className={inputClass}
                     >
                       <option value="">Unfiled</option>
+
                       {folders.map((folder) => (
                         <option key={folder.id} value={folder.id}>
                           {folder.name}
@@ -1100,6 +1153,7 @@ export default function DocumentsPage() {
                       className={inputClass}
                     >
                       <option value="">No department</option>
+
                       {departments.map((department) => (
                         <option key={department.id} value={department.id}>
                           {department.name}
@@ -1127,6 +1181,7 @@ export default function DocumentsPage() {
                     <option value="department">Department</option>
                     <option value="organisation">Organisation</option>
                   </select>
+
                   <p className="mt-2 text-xs leading-5 text-slate-500">
                     Access is still governed by the current database
                     permissions. Selecting a broader scope does not itself
@@ -1164,9 +1219,11 @@ export default function DocumentsPage() {
                   <p className="text-xs font-semibold uppercase tracking-wide text-emerald-700">
                     Document details
                   </p>
+
                   <h2 className="mt-2 break-words text-xl font-bold text-slate-900">
                     {selectedDocument.title}
                   </h2>
+
                   <p className="mt-1 break-all text-sm text-slate-500">
                     {selectedDocument.file_name}
                   </p>
@@ -1251,6 +1308,7 @@ export default function DocumentsPage() {
                     <h3 className="mb-2 text-sm font-semibold text-slate-900">
                       Description
                     </h3>
+
                     <p className="whitespace-pre-wrap text-sm leading-6 text-slate-600">
                       {selectedDocument.description}
                     </p>
@@ -1262,6 +1320,7 @@ export default function DocumentsPage() {
                     <h3 className="text-sm font-semibold text-slate-900">
                       Version history
                     </h3>
+
                     <span className="text-xs text-slate-400">
                       {versions.length} version(s)
                     </span>
@@ -1286,13 +1345,16 @@ export default function DocumentsPage() {
                             <p className="text-sm font-semibold text-slate-800">
                               Version {version.version_number}
                             </p>
+
                             <p className="truncate text-xs text-slate-500">
                               {version.file_name}
                             </p>
+
                             <p className="mt-1 text-xs text-slate-400">
                               {formatDate(version.created_at)} ·{" "}
                               {formatBytes(version.file_size)}
                             </p>
+
                             {version.change_notes && (
                               <p className="mt-1 text-xs text-slate-500">
                                 {version.change_notes}
@@ -1319,9 +1381,7 @@ export default function DocumentsPage() {
                     onClick={() => toggleStar(selectedDocument)}
                     className="rounded-xl border border-slate-200 px-4 py-2.5 text-sm font-semibold text-amber-600 hover:bg-amber-50"
                   >
-                    {selectedDocument.is_starred
-                      ? "★ Unstar"
-                      : "☆ Star"}
+                    {selectedDocument.is_starred ? "★ Unstar" : "☆ Star"}
                   </button>
 
                   {selectedDocument.status === "active" ? (

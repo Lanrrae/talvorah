@@ -1,3 +1,4 @@
+
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -112,13 +113,11 @@ export default function MemosPage() {
 
   const [organisationId, setOrganisationId] = useState("");
   const [currentMemberId, setCurrentMemberId] = useState("");
-  const [isPlatformSuperAdmin, setIsPlatformSuperAdmin] = useState(false);
 
   const [memos, setMemos] = useState<Memo[]>([]);
   const [recipients, setRecipients] = useState<Recipient[]>([]);
   const [members, setMembers] = useState<Member[]>([]);
   const [departments, setDepartments] = useState<Department[]>([]);
-  const [events, setEvents] = useState<MemoEvent[]>([]);
 
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -142,6 +141,7 @@ export default function MemosPage() {
   const [processingAction, setProcessingAction] = useState("");
 
   const [eventHistory, setEventHistory] = useState<MemoEvent[]>([]);
+  const [loadingDetails, setLoadingDetails] = useState(false);
 
   const loadData = useCallback(async () => {
     if (!organisationId) {
@@ -156,10 +156,9 @@ export default function MemosPage() {
     setLoading(true);
     setError("");
 
-    const [authResult, adminResult, memberResult, departmentResult, memoResult] =
+    const [authResult, memberResult, departmentResult, memoResult] =
       await Promise.all([
         supabase.auth.getUser(),
-        supabase.rpc("is_platform_super_admin"),
         supabase
           .from("organisation_members")
           .select("id, user_id, role, department_id")
@@ -180,9 +179,12 @@ export default function MemosPage() {
       ]);
 
     const userId = authResult.data.user?.id ?? "";
-    const platformAdmin = adminResult.data === true;
 
-    setIsPlatformSuperAdmin(platformAdmin);
+    if (!userId) {
+      setError("Your session has expired. Please sign in again.");
+      setLoading(false);
+      return;
+    }
 
     if (memberResult.error) {
       setError(memberResult.error.message);
@@ -200,10 +202,16 @@ export default function MemosPage() {
     const userIds = [...new Set(rawMembers.map((member) => member.user_id))];
 
     if (userIds.length) {
-      const { data: profiles } = await supabase
+      const { data: profiles, error: profileError } = await supabase
         .from("profiles")
         .select("id, full_name, designation")
         .in("id", userIds);
+
+      if (profileError) {
+        setError(
+          `Could not load employee profiles: ${profileError.message}`
+        );
+      }
 
       profileMap = new Map(
         (profiles ?? []).map((profile) => [
@@ -234,7 +242,6 @@ export default function MemosPage() {
     );
 
     setCurrentMemberId(currentMember?.id ?? "");
-
     setDepartments(departmentResult.data ?? []);
 
     if (memoResult.error) {
@@ -298,7 +305,7 @@ export default function MemosPage() {
   }, []);
 
   useEffect(() => {
-    loadData();
+    void loadData();
   }, [loadData]);
 
   const memberName = useCallback(
@@ -330,6 +337,7 @@ export default function MemosPage() {
 
     return memos.filter((memo) => {
       const isAuthor = memo.created_by_member_id === currentMemberId;
+
       const isRecipient = recipients.some(
         (recipient) =>
           recipient.memo_id === memo.id &&
@@ -351,26 +359,29 @@ export default function MemosPage() {
     });
   }, [memos, recipients, currentMemberId, activeTab, search]);
 
-  const counts = {
-    all: memos.length,
-    inbox: memos.filter(
-      (memo) =>
-        memo.created_by_member_id !== currentMemberId &&
-        recipients.some(
-          (recipient) =>
-            recipient.memo_id === memo.id &&
-            recipient.recipient_member_id === currentMemberId
-        )
-    ).length,
-    outbox: memos.filter(
-      (memo) => memo.created_by_member_id === currentMemberId
-    ).length,
-    drafts: memos.filter(
-      (memo) =>
-        memo.created_by_member_id === currentMemberId &&
-        memo.status === "draft"
-    ).length,
-  };
+  const counts = useMemo(
+    () => ({
+      all: memos.length,
+      inbox: memos.filter(
+        (memo) =>
+          memo.created_by_member_id !== currentMemberId &&
+          recipients.some(
+            (recipient) =>
+              recipient.memo_id === memo.id &&
+              recipient.recipient_member_id === currentMemberId
+          )
+      ).length,
+      outbox: memos.filter(
+        (memo) => memo.created_by_member_id === currentMemberId
+      ).length,
+      drafts: memos.filter(
+        (memo) =>
+          memo.created_by_member_id === currentMemberId &&
+          memo.status === "draft"
+      ).length,
+    }),
+    [memos, recipients, currentMemberId]
+  );
 
   function resetComposer() {
     setSubject("");
@@ -447,83 +458,101 @@ export default function MemosPage() {
       return;
     }
 
-    if (validRecipients.some((recipient) => recipient.memberId === currentMemberId)) {
+    if (
+      validRecipients.some(
+        (recipient) => recipient.memberId === currentMemberId
+      )
+    ) {
       setError("You cannot route the memo to yourself.");
+      return;
+    }
+
+    const invalidRecipient = validRecipients.find(
+      (recipient) =>
+        !members.some(
+          (member) =>
+            member.id === recipient.memberId &&
+            member.id !== currentMemberId
+        )
+    );
+
+    if (invalidRecipient) {
+      setError("One or more selected recipients are no longer active.");
       return;
     }
 
     setSaving(true);
 
-    const referenceNumber = generateReference();
+    try {
+      const referenceNumber = generateReference();
 
-    const { data: memo, error: memoError } = await supabase
-      .from("memos")
-      .insert({
-        organisation_id: organisationId,
-        reference_number: referenceNumber,
-        subject: subject.trim(),
-        body: body.trim(),
-        created_by_member_id: currentMemberId,
-        originating_department_id: originatingDepartmentId || null,
-        status: "draft",
-      })
-      .select(
-        "id, organisation_id, reference_number, subject, body, created_by_member_id, originating_department_id, status, current_recipient_member_id, memo_date, created_at, updated_at"
-      )
-      .single();
+      const { data: memo, error: memoError } = await supabase
+        .from("memos")
+        .insert({
+          organisation_id: organisationId,
+          reference_number: referenceNumber,
+          subject: subject.trim(),
+          body: body.trim(),
+          created_by_member_id: currentMemberId,
+          originating_department_id: originatingDepartmentId || null,
+          status: "draft",
+        })
+        .select(
+          "id, organisation_id, reference_number, subject, body, created_by_member_id, originating_department_id, status, current_recipient_member_id, memo_date, created_at, updated_at"
+        )
+        .single();
 
-    if (memoError || !memo) {
-      setError(memoError?.message || "Could not create the memo.");
+      if (memoError || !memo) {
+        throw new Error(memoError?.message || "Could not create the memo.");
+      }
+
+      if (validRecipients.length) {
+        const recipientRows = validRecipients.map((recipient, index) => ({
+          memo_id: memo.id,
+          recipient_member_id: recipient.memberId,
+          recipient_type: recipient.recipientType,
+          sequence_order: index + 1,
+          status: "pending",
+        }));
+
+        const { error: recipientsError } = await supabase
+          .from("memo_recipients")
+          .insert(recipientRows);
+
+        if (recipientsError) {
+          throw new Error(
+            `The memo draft was created, but its routing list could not be saved: ${recipientsError.message}`
+          );
+        }
+      }
+
+      if (submitImmediately) {
+        const { error: submitError } = await supabase.rpc("submit_memo", {
+          p_memo_id: memo.id,
+        });
+
+        if (submitError) {
+          throw new Error(
+            `The draft was saved, but submission failed: ${submitError.message}`
+          );
+        }
+
+        setSuccess("Memo submitted successfully.");
+      } else {
+        setSuccess("Memo saved as a draft.");
+      }
+
+      resetComposer();
+      setShowComposer(false);
+      await loadData();
+    } catch (err) {
+      setError(
+        err instanceof Error ? err.message : "An unexpected error occurred."
+      );
+      await loadData();
+    } finally {
       setSaving(false);
-      return;
     }
-
-    if (validRecipients.length) {
-      const recipientRows = validRecipients.map((recipient, index) => ({
-        memo_id: memo.id,
-        recipient_member_id: recipient.memberId,
-        recipient_type: recipient.recipientType,
-        sequence_order: index + 1,
-        status: "pending",
-      }));
-
-      const { error: recipientsError } = await supabase
-        .from("memo_recipients")
-        .insert(recipientRows);
-
-      if (recipientsError) {
-        setError(
-          `The memo draft was created, but its routing list could not be saved: ${recipientsError.message}`
-        );
-        setSaving(false);
-        await loadData();
-        return;
-      }
-    }
-
-    if (submitImmediately) {
-      const { error: submitError } = await supabase.rpc("submit_memo", {
-        p_memo_id: memo.id,
-      });
-
-      if (submitError) {
-        setError(
-          `The draft was saved, but submission failed: ${submitError.message}`
-        );
-        setSaving(false);
-        await loadData();
-        return;
-      }
-
-      setSuccess("Memo submitted successfully.");
-    } else {
-      setSuccess("Memo saved as a draft.");
-    }
-
-    resetComposer();
-    setShowComposer(false);
-    setSaving(false);
-    await loadData();
   }
 
   async function submitDraft(memo: Memo) {
@@ -546,26 +575,49 @@ export default function MemosPage() {
   }
 
   async function loadMemoDetails(memo: Memo) {
+    setError("");
     setSelectedMemo(memo);
     setActionComments("");
     setEventHistory([]);
+    setLoadingDetails(true);
 
-    const { data, error: historyError } = await supabase
-      .from("memo_events")
-      .select(
-        "id, memo_id, actor_member_id, actor_user_id, action, comments, created_at"
-      )
-      .eq("memo_id", memo.id)
-      .order("created_at", { ascending: true });
+    try {
+      const { error: viewError } = await supabase.rpc("record_memo_view", {
+        p_memo_id: memo.id,
+      });
 
-    if (historyError) {
-      setError(historyError.message);
-    } else {
+      if (viewError) {
+        throw new Error(viewError.message);
+      }
+
+      const { data, error: historyError } = await supabase
+        .from("memo_events")
+        .select(
+          "id, memo_id, actor_member_id, actor_user_id, action, comments, created_at"
+        )
+        .eq("memo_id", memo.id)
+        .order("created_at", { ascending: true });
+
+      if (historyError) {
+        throw new Error(historyError.message);
+      }
+
       setEventHistory((data ?? []) as MemoEvent[]);
+    } catch (err) {
+      setSelectedMemo(null);
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Unable to open this memo."
+      );
+    } finally {
+      setLoadingDetails(false);
     }
   }
 
-  async function processMemo(action: "forward" | "approve" | "return" | "reject") {
+  async function processMemo(
+    action: "forward" | "approve" | "return" | "reject"
+  ) {
     if (!selectedMemo) return;
 
     setError("");
@@ -615,9 +667,8 @@ export default function MemosPage() {
 
   const canProcessSelected =
     !!selectedMemo &&
-    selectedMemo.status !== "draft" &&
     ["submitted", "in_review"].includes(selectedMemo.status) &&
-    (isCurrentRecipient || isPlatformSuperAdmin);
+    isCurrentRecipient;
 
   return (
     <div className="min-h-screen bg-slate-50 px-4 py-6 text-slate-800 sm:px-6 lg:px-8">
@@ -648,7 +699,7 @@ export default function MemosPage() {
             </button>
 
             <button
-              onClick={loadData}
+              onClick={() => void loadData()}
               disabled={loading}
               className="rounded-xl border border-slate-200 bg-white px-4 py-3 text-sm font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-50"
             >
@@ -726,9 +777,7 @@ export default function MemosPage() {
         <div className="overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm">
           <div className="flex items-center justify-between border-b border-slate-100 px-5 py-4">
             <div>
-              <h2 className="font-semibold text-slate-900">
-                Memo register
-              </h2>
+              <h2 className="font-semibold text-slate-900">Memo register</h2>
               <p className="mt-1 text-xs text-slate-500">
                 Official correspondence and routing history
               </p>
@@ -806,12 +855,8 @@ export default function MemosPage() {
                           Department:{" "}
                           {departmentName(memo.originating_department_id)}
                         </span>
-                        <span>
-                          Created: {formatDate(memo.created_at)}
-                        </span>
-                        <span>
-                          {memoRecipients.length} recipient(s)
-                        </span>
+                        <span>Created: {formatDate(memo.created_at)}</span>
+                        <span>{memoRecipients.length} recipient(s)</span>
                       </div>
 
                       {memo.current_recipient_member_id && (
@@ -826,7 +871,7 @@ export default function MemosPage() {
                       {memo.status === "draft" &&
                         memo.created_by_member_id === currentMemberId && (
                           <button
-                            onClick={() => submitDraft(memo)}
+                            onClick={() => void submitDraft(memo)}
                             disabled={saving}
                             className="rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
                           >
@@ -835,7 +880,7 @@ export default function MemosPage() {
                         )}
 
                       <button
-                        onClick={() => loadMemoDetails(memo)}
+                        onClick={() => void loadMemoDetails(memo)}
                         className="rounded-lg border border-slate-200 px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-100"
                       >
                         View details
@@ -872,7 +917,16 @@ export default function MemosPage() {
               </div>
 
               <form
-                onSubmit={(event) => createMemo(event, false)}
+                onSubmit={(event) => {
+                  const submitter = (
+                    event.nativeEvent as SubmitEvent
+                  ).submitter as HTMLButtonElement | null;
+
+                  void createMemo(
+                    event,
+                    submitter?.dataset.submitMode === "submit"
+                  );
+                }}
                 className="space-y-5 p-6"
               >
                 <div>
@@ -952,6 +1006,7 @@ export default function MemosPage() {
                           </span>
 
                           <select
+                            required
                             value={recipient.memberId}
                             onChange={(event) =>
                               updateRouteRecipient(
@@ -1012,9 +1067,8 @@ export default function MemosPage() {
                   )}
 
                   <p className="mt-3 text-xs text-slate-400">
-                    A recipient marked "Through" is included in the routing
-                    chain. "For action" and "For information" identify the
-                    recipient's intended role.
+                    Recipients are processed in the order shown. Information
+                    recipients are copied into the correspondence.
                   </p>
                 </div>
 
@@ -1032,6 +1086,7 @@ export default function MemosPage() {
 
                   <button
                     type="submit"
+                    data-submit-mode="draft"
                     disabled={saving}
                     className="rounded-xl border border-emerald-200 bg-emerald-50 px-5 py-3 text-sm font-semibold text-emerald-700 hover:bg-emerald-100 disabled:opacity-50"
                   >
@@ -1039,24 +1094,12 @@ export default function MemosPage() {
                   </button>
 
                   <button
-                    type="button"
+                    type="submit"
+                    data-submit-mode="submit"
                     disabled={saving}
-                    onClick={(event) => {
-                      const form = event.currentTarget.closest("form");
-                      if (form) {
-                        const submitEvent = new Event("submit", {
-                          bubbles: true,
-                          cancelable: true,
-                        });
-                        Object.defineProperty(submitEvent, "submitMemoNow", {
-                          value: true,
-                        });
-                        form.dispatchEvent(submitEvent);
-                      }
-                    }}
                     className="rounded-xl bg-emerald-600 px-5 py-3 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
                   >
-                    Submit memo
+                    {saving ? "Processing..." : "Submit memo"}
                   </button>
                 </div>
               </form>
@@ -1093,197 +1136,205 @@ export default function MemosPage() {
               </div>
 
               <div className="max-h-[70vh] space-y-6 overflow-y-auto p-6">
-                <div className="grid gap-4 sm:grid-cols-2">
-                  <div>
-                    <p className="text-xs text-slate-400">Originator</p>
-                    <p className="mt-1 text-sm font-medium text-slate-800">
-                      {memberName(selectedMemo.created_by_member_id)}
-                    </p>
-                  </div>
-                  <div>
-                    <p className="text-xs text-slate-400">
-                      Originating department
-                    </p>
-                    <p className="mt-1 text-sm font-medium text-slate-800">
-                      {departmentName(
-                        selectedMemo.originating_department_id
+                {loadingDetails ? (
+                  <p className="py-10 text-center text-sm text-slate-500">
+                    Loading memo details...
+                  </p>
+                ) : (
+                  <>
+                    <div className="grid gap-4 sm:grid-cols-2">
+                      <div>
+                        <p className="text-xs text-slate-400">Originator</p>
+                        <p className="mt-1 text-sm font-medium text-slate-800">
+                          {memberName(selectedMemo.created_by_member_id)}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-xs text-slate-400">
+                          Originating department
+                        </p>
+                        <p className="mt-1 text-sm font-medium text-slate-800">
+                          {departmentName(
+                            selectedMemo.originating_department_id
+                          )}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-xs text-slate-400">Memo date</p>
+                        <p className="mt-1 text-sm font-medium text-slate-800">
+                          {selectedMemo.memo_date}
+                        </p>
+                      </div>
+                      <div>
+                        <p className="text-xs text-slate-400">Last updated</p>
+                        <p className="mt-1 text-sm font-medium text-slate-800">
+                          {formatDate(selectedMemo.updated_at)}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="border-t border-slate-100 pt-5">
+                      <h3 className="mb-3 text-sm font-semibold text-slate-900">
+                        Memo content
+                      </h3>
+                      <div className="whitespace-pre-wrap rounded-xl bg-slate-50 p-5 text-sm leading-7 text-slate-700">
+                        {selectedMemo.body}
+                      </div>
+                    </div>
+
+                    <div className="border-t border-slate-100 pt-5">
+                      <h3 className="mb-3 text-sm font-semibold text-slate-900">
+                        Routing sequence
+                      </h3>
+
+                      {selectedRecipients.length === 0 ? (
+                        <p className="text-sm text-slate-500">
+                          No recipients have been assigned.
+                        </p>
+                      ) : (
+                        <div className="space-y-3">
+                          {selectedRecipients.map((recipient, index) => (
+                            <div
+                              key={recipient.id}
+                              className="flex items-center gap-3 rounded-xl border border-slate-100 p-3"
+                            >
+                              <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-slate-100 text-xs font-bold text-slate-600">
+                                {index + 1}
+                              </span>
+                              <div className="min-w-0 flex-1">
+                                <p className="text-sm font-medium text-slate-800">
+                                  {memberName(recipient.recipient_member_id)}
+                                </p>
+                                <p className="mt-1 text-xs capitalize text-slate-500">
+                                  {recipient.recipient_type} ·{" "}
+                                  {displayStatus(recipient.status)}
+                                </p>
+                                {recipient.comments && (
+                                  <p className="mt-1 text-xs text-slate-500">
+                                    {recipient.comments}
+                                  </p>
+                                )}
+                              </div>
+                              {recipient.acted_at && (
+                                <span className="text-right text-[10px] text-slate-400">
+                                  {formatDate(recipient.acted_at)}
+                                </span>
+                              )}
+                            </div>
+                          ))}
+                        </div>
                       )}
-                    </p>
-                  </div>
-                  <div>
-                    <p className="text-xs text-slate-400">Memo date</p>
-                    <p className="mt-1 text-sm font-medium text-slate-800">
-                      {selectedMemo.memo_date}
-                    </p>
-                  </div>
-                  <div>
-                    <p className="text-xs text-slate-400">Last updated</p>
-                    <p className="mt-1 text-sm font-medium text-slate-800">
-                      {formatDate(selectedMemo.updated_at)}
-                    </p>
-                  </div>
-                </div>
+                    </div>
 
-                <div className="border-t border-slate-100 pt-5">
-                  <h3 className="mb-3 text-sm font-semibold text-slate-900">
-                    Memo content
-                  </h3>
-                  <div className="whitespace-pre-wrap rounded-xl bg-slate-50 p-5 text-sm leading-7 text-slate-700">
-                    {selectedMemo.body}
-                  </div>
-                </div>
+                    <div className="border-t border-slate-100 pt-5">
+                      <h3 className="mb-3 text-sm font-semibold text-slate-900">
+                        Activity history
+                      </h3>
 
-                <div className="border-t border-slate-100 pt-5">
-                  <h3 className="mb-3 text-sm font-semibold text-slate-900">
-                    Routing sequence
-                  </h3>
-
-                  {selectedRecipients.length === 0 ? (
-                    <p className="text-sm text-slate-500">
-                      No recipients have been assigned.
-                    </p>
-                  ) : (
-                    <div className="space-y-3">
-                      {selectedRecipients.map((recipient, index) => (
-                        <div
-                          key={recipient.id}
-                          className="flex items-center gap-3 rounded-xl border border-slate-100 p-3"
-                        >
-                          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-slate-100 text-xs font-bold text-slate-600">
-                            {index + 1}
-                          </span>
-                          <div className="min-w-0 flex-1">
-                            <p className="text-sm font-medium text-slate-800">
-                              {memberName(recipient.recipient_member_id)}
-                            </p>
-                            <p className="mt-1 text-xs capitalize text-slate-500">
-                              {recipient.recipient_type} ·{" "}
-                              {displayStatus(recipient.status)}
-                            </p>
-                            {recipient.comments && (
-                              <p className="mt-1 text-xs text-slate-500">
-                                {recipient.comments}
+                      {eventHistory.length === 0 ? (
+                        <p className="text-sm text-slate-500">
+                          No activity has been recorded yet.
+                        </p>
+                      ) : (
+                        <div className="space-y-3">
+                          {eventHistory.map((event) => (
+                            <div
+                              key={event.id}
+                              className="border-l-2 border-emerald-200 pl-4"
+                            >
+                              <p className="text-sm font-medium capitalize text-slate-800">
+                                {displayStatus(event.action)}
                               </p>
-                            )}
-                          </div>
-                          {recipient.acted_at && (
-                            <span className="text-right text-[10px] text-slate-400">
-                              {formatDate(recipient.acted_at)}
-                            </span>
-                          )}
+                              {event.comments && (
+                                <p className="mt-1 text-sm text-slate-600">
+                                  {event.comments}
+                                </p>
+                              )}
+                              <p className="mt-1 text-xs text-slate-400">
+                                {memberName(event.actor_member_id)} ·{" "}
+                                {formatDate(event.created_at)}
+                              </p>
+                            </div>
+                          ))}
                         </div>
-                      ))}
+                      )}
                     </div>
-                  )}
-                </div>
 
-                <div className="border-t border-slate-100 pt-5">
-                  <h3 className="mb-3 text-sm font-semibold text-slate-900">
-                    Activity history
-                  </h3>
-
-                  {eventHistory.length === 0 ? (
-                    <p className="text-sm text-slate-500">
-                      No activity has been recorded yet.
-                    </p>
-                  ) : (
-                    <div className="space-y-3">
-                      {eventHistory.map((event) => (
-                        <div
-                          key={event.id}
-                          className="border-l-2 border-emerald-200 pl-4"
+                    {selectedMemo.status === "draft" && isSelectedAuthor && (
+                      <div className="border-t border-slate-100 pt-5">
+                        <button
+                          onClick={() => void submitDraft(selectedMemo)}
+                          disabled={saving}
+                          className="rounded-xl bg-emerald-600 px-5 py-3 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
                         >
-                          <p className="text-sm font-medium capitalize text-slate-800">
-                            {displayStatus(event.action)}
-                          </p>
-                          {event.comments && (
-                            <p className="mt-1 text-sm text-slate-600">
-                              {event.comments}
-                            </p>
-                          )}
-                          <p className="mt-1 text-xs text-slate-400">
-                            {memberName(event.actor_member_id)} ·{" "}
-                            {formatDate(event.created_at)}
-                          </p>
+                          Submit this memo
+                        </button>
+                      </div>
+                    )}
+
+                    {canProcessSelected && (
+                      <div className="border-t border-slate-100 pt-5">
+                        <h3 className="mb-2 text-sm font-semibold text-slate-900">
+                          Process memo
+                        </h3>
+                        <p className="mb-3 text-xs text-slate-500">
+                          Add a comment if required, then choose the action.
+                        </p>
+
+                        <textarea
+                          rows={3}
+                          value={actionComments}
+                          onChange={(event) =>
+                            setActionComments(event.target.value)
+                          }
+                          placeholder="Enter comments or instructions..."
+                          className={inputClass}
+                        />
+
+                        <div className="mt-4 flex flex-wrap gap-2">
+                          <button
+                            onClick={() => void processMemo("forward")}
+                            disabled={!!processingAction}
+                            className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-2.5 text-sm font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-50"
+                          >
+                            {processingAction === "forward"
+                              ? "Processing..."
+                              : "Forward"}
+                          </button>
+
+                          <button
+                            onClick={() => void processMemo("approve")}
+                            disabled={!!processingAction}
+                            className="rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                          >
+                            {processingAction === "approve"
+                              ? "Processing..."
+                              : "Approve"}
+                          </button>
+
+                          <button
+                            onClick={() => void processMemo("return")}
+                            disabled={!!processingAction}
+                            className="rounded-lg border border-purple-200 bg-purple-50 px-4 py-2.5 text-sm font-semibold text-purple-700 hover:bg-purple-100 disabled:opacity-50"
+                          >
+                            {processingAction === "return"
+                              ? "Processing..."
+                              : "Return"}
+                          </button>
+
+                          <button
+                            onClick={() => void processMemo("reject")}
+                            disabled={!!processingAction}
+                            className="rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-sm font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50"
+                          >
+                            {processingAction === "reject"
+                              ? "Processing..."
+                              : "Reject"}
+                          </button>
                         </div>
-                      ))}
-                    </div>
-                  )}
-                </div>
-
-                {selectedMemo.status === "draft" && isSelectedAuthor && (
-                  <div className="border-t border-slate-100 pt-5">
-                    <button
-                      onClick={() => submitDraft(selectedMemo)}
-                      disabled={saving}
-                      className="rounded-xl bg-emerald-600 px-5 py-3 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
-                    >
-                      Submit this memo
-                    </button>
-                  </div>
-                )}
-
-                {canProcessSelected && (
-                  <div className="border-t border-slate-100 pt-5">
-                    <h3 className="mb-2 text-sm font-semibold text-slate-900">
-                      Process memo
-                    </h3>
-                    <p className="mb-3 text-xs text-slate-500">
-                      Add a comment if required, then choose the action.
-                    </p>
-
-                    <textarea
-                      rows={3}
-                      value={actionComments}
-                      onChange={(event) =>
-                        setActionComments(event.target.value)
-                      }
-                      placeholder="Enter comments or instructions..."
-                      className={inputClass}
-                    />
-
-                    <div className="mt-4 flex flex-wrap gap-2">
-                      <button
-                        onClick={() => processMemo("forward")}
-                        disabled={!!processingAction}
-                        className="rounded-lg border border-blue-200 bg-blue-50 px-4 py-2.5 text-sm font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-50"
-                      >
-                        {processingAction === "forward"
-                          ? "Processing..."
-                          : "Forward"}
-                      </button>
-
-                      <button
-                        onClick={() => processMemo("approve")}
-                        disabled={!!processingAction}
-                        className="rounded-lg bg-emerald-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
-                      >
-                        {processingAction === "approve"
-                          ? "Processing..."
-                          : "Approve"}
-                      </button>
-
-                      <button
-                        onClick={() => processMemo("return")}
-                        disabled={!!processingAction}
-                        className="rounded-lg border border-purple-200 bg-purple-50 px-4 py-2.5 text-sm font-semibold text-purple-700 hover:bg-purple-100 disabled:opacity-50"
-                      >
-                        {processingAction === "return"
-                          ? "Processing..."
-                          : "Return"}
-                      </button>
-
-                      <button
-                        onClick={() => processMemo("reject")}
-                        disabled={!!processingAction}
-                        className="rounded-lg border border-red-200 bg-red-50 px-4 py-2.5 text-sm font-semibold text-red-700 hover:bg-red-100 disabled:opacity-50"
-                      >
-                        {processingAction === "reject"
-                          ? "Processing..."
-                          : "Reject"}
-                      </button>
-                    </div>
-                  </div>
+                      </div>
+                    )}
+                  </>
                 )}
               </div>
             </div>

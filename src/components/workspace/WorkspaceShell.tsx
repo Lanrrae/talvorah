@@ -49,9 +49,20 @@ const navigation = [
       { label: "Projects", href: "/dashboard/projects", icon: "folder" },
       { label: "Tasks", href: "/dashboard/tasks", icon: "check" },
       { label: "Messages", href: "/dashboard/messages", icon: "message" },
-      { label: "Meetings & Calendar", href: "/dashboard/calendar", icon: "calendar" },
+      { label: "Meetings", href: "/dashboard/meetings", icon: "video" },
+      { label: "Calendar", href: "/dashboard/calendar", icon: "calendar" },
       { label: "Documents", href: "/dashboard/documents", icon: "file" },
       { label: "Talvorah AI", href: "/dashboard/ai", icon: "sparkles" },
+    ],
+  },
+  {
+    heading: "PLATFORM",
+    items: [
+      {
+        label: "User Management",
+        href: "/dashboard/super-admin/users",
+        icon: "users",
+      },
     ],
   },
   {
@@ -70,6 +81,7 @@ const icons: Record<string, string> = {
   folder: "M3 6a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v10H3z",
   check: "m5 12 4 4L19 6",
   message: "M21 11.5a8.5 8.5 0 0 1-8.5 8.5 9 9 0 0 1-4-.9L3 21l1.9-5.5a9 9 0 0 1-.9-4A8.5 8.5 0 0 1 12.5 3h.5a8.5 8.5 0 0 1 8 8z",
+  video: "M15 10l5-3v10l-5-3z M3 6h12v12H3z",
   calendar: "M8 2v4 M16 2v4 M3 10h18 M5 4h14a2 2 0 0 1 2 2v14H3V6a2 2 0 0 1 2-2z",
   file: "M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z M14 2v6h6 M8 13h8 M8 17h8",
   sparkles: "M12 3l1.9 5.8L20 11l-6.1 2.2L12 19l-1.9-5.8L4 11l6.1-2.2L12 3z M19 14l1.1 2.9L23 18l-2.9 1.1L19 22l-1.1-2.9L15 18l2.9-1.1L19 14z M5 2l.8 2.2L8 5l-2.2.8L5 8l-.8-2.2L2 5l2.2-.8L5 2z",
@@ -144,7 +156,6 @@ function WorkspaceShellContent({
   const [userRole, setUserRole] = useState("loading");
   const [roleLoading, setRoleLoading] = useState(true);
 
-  // Load the actual role of the signed-in user.
   useEffect(() => {
     let cancelled = false;
 
@@ -158,6 +169,7 @@ function WorkspaceShellContent({
         } = await supabase.auth.getUser();
 
         if (userError) throw userError;
+
         if (!user) {
           if (!cancelled) setUserRole("employee");
           return;
@@ -353,34 +365,40 @@ function WorkspaceShellContent({
             </div>
 
             <nav className="mt-7 flex-1 space-y-7 overflow-y-auto px-4 pb-5">
-              {navigation.map((group) => (
-                <div key={group.heading}>
-                  <p className="mb-3 px-3 text-[10px] font-semibold tracking-[2px] text-slate-500">
-                    {group.heading}
-                  </p>
+              {navigation
+                .filter(
+                  (group) =>
+                    group.heading !== "PLATFORM" ||
+                    userRole === "super_admin"
+                )
+                .map((group) => (
+                  <div key={group.heading}>
+                    <p className="mb-3 px-3 text-[10px] font-semibold tracking-[2px] text-slate-500">
+                      {group.heading}
+                    </p>
 
-                  <div className="space-y-1">
-                    {group.items.map((item) => (
-                      <Link
-                        key={item.href}
-                        href={item.href}
-                        onClick={() => setMobileOpen(false)}
-                        className={`flex items-center gap-3 rounded-xl px-3 py-3 text-[13px] font-medium transition ${
-                          isActive(item.href)
-                            ? "workspace-active-nav"
-                            : "text-slate-400 hover:bg-white/5 hover:text-white"
-                        }`}
-                      >
-                        <Icon name={item.icon} size={18} />
-                        {item.label}
-                        {isActive(item.href) && (
-                          <span className="ml-auto h-1.5 w-1.5 rounded-full bg-white" />
-                        )}
-                      </Link>
-                    ))}
+                    <div className="space-y-1">
+                      {group.items.map((item) => (
+                        <Link
+                          key={item.href}
+                          href={item.href}
+                          onClick={() => setMobileOpen(false)}
+                          className={`flex items-center gap-3 rounded-xl px-3 py-3 text-[13px] font-medium transition ${
+                            isActive(item.href)
+                              ? "workspace-active-nav"
+                              : "text-slate-400 hover:bg-white/5 hover:text-white"
+                          }`}
+                        >
+                          <Icon name={item.icon} size={18} />
+                          {item.label}
+                          {isActive(item.href) && (
+                            <span className="ml-auto h-1.5 w-1.5 rounded-full bg-white" />
+                          )}
+                        </Link>
+                      ))}
+                    </div>
                   </div>
-                </div>
-              ))}
+                ))}
             </nav>
 
             <div className="border-t border-white/10 p-5">
@@ -528,7 +546,11 @@ function WorkspaceShellContent({
   );
 }
 
-export default function WorkspaceShell({ children }: { children: ReactNode }) {
+export default function WorkspaceShell({
+  children,
+}: {
+  children: ReactNode;
+}) {
   return (
     <Suspense
       fallback={
