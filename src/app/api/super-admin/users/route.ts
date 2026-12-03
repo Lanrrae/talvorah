@@ -36,7 +36,7 @@ const DESIGNATIONS = [
   "MD/CEO",
 ];
 
-const MEMBERSHIP_STATUSES = ["active", "inactive", "suspended"];
+const MEMBERSHIP_STATUSES = ["active", "invited", "suspended"];
 
 function jsonError(message: string, status = 400) {
   return NextResponse.json(
