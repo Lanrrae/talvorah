@@ -88,7 +88,15 @@ async function authorizeSuperAdmin() {
     .maybeSingle();
 
   if (error) {
-    console.error("Platform access check failed:", error);
+    console.error(
+      "Platform access check failed:",
+      JSON.stringify({
+        message: error?.message ?? String(error),
+        code: error?.code ?? null,
+        details: error?.details ?? null,
+        hint: error?.hint ?? null,
+      })
+    );
 
     return {
       authorized: false as const,
@@ -156,23 +164,30 @@ export async function GET() {
       profilesResult,
       membershipsResult,
       organisationsResult,
+      departmentsResult,
       platformRolesResult,
     ] = await Promise.all([
       getAllAuthUsers(supabase),
       supabase.from("profiles").select("*"),
       supabase.from("organisation_members").select("*"),
       supabase.from("organisations").select("*"),
+      supabase
+        .from("departments")
+        .select("id, organisation_id, name, created_at")
+        .order("name", { ascending: true }),
       supabase.from("platform_admins").select("user_id, role"),
     ]);
 
     if (profilesResult.error) throw profilesResult.error;
     if (membershipsResult.error) throw membershipsResult.error;
     if (organisationsResult.error) throw organisationsResult.error;
+    if (departmentsResult.error) throw departmentsResult.error;
     if (platformRolesResult.error) throw platformRolesResult.error;
 
     const profiles = profilesResult.data ?? [];
     const memberships = membershipsResult.data ?? [];
     const organisations = organisationsResult.data ?? [];
+    const departments = departmentsResult.data ?? [];
     const platformRoles = platformRolesResult.data ?? [];
 
     const profileMap = new Map(
@@ -236,6 +251,7 @@ export async function GET() {
       success: true,
       users,
       organisations,
+      departments,
       memberships,
       summary: {
         registered_users: users.length,
@@ -253,21 +269,16 @@ export async function GET() {
           (user: any) => !user.platform_role
         ).length,
         active_memberships: memberships.filter(
-          (membership: any) =>
-            membership.status === "active"
+          (membership: any) => membership.status === "active"
         ).length,
         total_memberships: memberships.length,
       },
     });
   } catch (error: any) {
-    console.error(
-      "GET /api/super-admin/users:",
-      error
-    );
+    console.error("GET /api/super-admin/users:", error);
 
     return jsonError(
-      error?.message ??
-        "Unable to load registered accounts.",
+      error?.message ?? "Unable to load platform users.",
       500
     );
   }
@@ -283,75 +294,43 @@ export async function POST(request: NextRequest) {
 
     const supabase = auth.supabase;
     const body = await request.json();
-    const action = body.action;
+    const action = body?.action;
 
-    // Assign or change a platform role.
-    if (
-      action === "set_platform_role" ||
-      action === "make_super_admin"
-    ) {
+    if (!action || typeof action !== "string") {
+      return jsonError("A valid action is required.");
+    }
+
+    // SET PLATFORM ROLE
+    if (action === "set_platform_role") {
       const userId = body.userId;
-      const role = body.role ?? "super_admin";
+      const role = body.role as PlatformRole;
 
-      if (
-        !userId ||
-        !PLATFORM_ROLES.includes(role)
-      ) {
+      if (!userId || !PLATFORM_ROLES.includes(role)) {
+        return jsonError("A valid user and platform role are required.");
+      }
+
+      if (userId === auth.user.id && role !== "super_admin") {
         return jsonError(
-          "A valid user ID and platform role are required."
+          "You cannot remove your own Super Admin access."
         );
       }
 
+      const { data: targetAccess, error: targetError } =
+        await supabase
+          .from("platform_admins")
+          .select("user_id, role")
+          .eq("user_id", userId)
+          .maybeSingle();
+
+      if (targetError) throw targetError;
+
       if (
-        userId === auth.user.id &&
+        targetAccess?.role === "super_admin" &&
         role !== "super_admin"
       ) {
         return jsonError(
-          "You cannot remove or change your own Super Admin access."
+          "A Super Admin cannot be changed to another platform role."
         );
-      }
-
-      const { data: targetUser, error: targetError } =
-        await supabase.auth.admin.getUserById(userId);
-
-      if (targetError || !targetUser.user) {
-        return jsonError(
-          "The selected account could not be found.",
-          404
-        );
-      }
-
-      const {
-        data: existingRole,
-        error: existingRoleError,
-      } = await supabase
-        .from("platform_admins")
-        .select("user_id, role")
-        .eq("user_id", userId)
-        .maybeSingle();
-
-      if (existingRoleError) throw existingRoleError;
-
-      if (
-        existingRole?.role === "super_admin" &&
-        role !== "super_admin"
-      ) {
-        const { count, error: countError } =
-          await supabase
-            .from("platform_admins")
-            .select("*", {
-              count: "exact",
-              head: true,
-            })
-            .eq("role", "super_admin");
-
-        if (countError) throw countError;
-
-        if ((count ?? 0) <= 1) {
-          return jsonError(
-            "The last Platform Super Admin cannot be demoted."
-          );
-        }
       }
 
       const { error } = await supabase
@@ -368,11 +347,11 @@ export async function POST(request: NextRequest) {
 
       return NextResponse.json({
         success: true,
-        message: `Platform role updated to ${role}.`,
+        message: "Platform role updated successfully.",
       });
     }
 
-    // Remove platform access. Account becomes Regular.
+    // REMOVE PLATFORM ROLE
     if (action === "remove_platform_role") {
       const userId = body.userId;
 
@@ -386,34 +365,19 @@ export async function POST(request: NextRequest) {
         );
       }
 
-      const {
-        data: existingRole,
-        error: existingRoleError,
-      } = await supabase
-        .from("platform_admins")
-        .select("user_id, role")
-        .eq("user_id", userId)
-        .maybeSingle();
+      const { data: targetAccess, error: targetError } =
+        await supabase
+          .from("platform_admins")
+          .select("user_id, role")
+          .eq("user_id", userId)
+          .maybeSingle();
 
-      if (existingRoleError) throw existingRoleError;
+      if (targetError) throw targetError;
 
-      if (existingRole?.role === "super_admin") {
-        const { count, error: countError } =
-          await supabase
-            .from("platform_admins")
-            .select("*", {
-              count: "exact",
-              head: true,
-            })
-            .eq("role", "super_admin");
-
-        if (countError) throw countError;
-
-        if ((count ?? 0) <= 1) {
-          return jsonError(
-            "The last Platform Super Admin cannot be removed."
-          );
-        }
+      if (targetAccess?.role === "super_admin") {
+        return jsonError(
+          "A Super Admin cannot be removed by this action."
+        );
       }
 
       const { error } = await supabase
@@ -425,112 +389,91 @@ export async function POST(request: NextRequest) {
 
       return NextResponse.json({
         success: true,
-        message:
-          "Platform access removed. The account is now a Regular Account.",
+        message: "Platform role removed successfully.",
       });
     }
 
-    // Create an organisation and optionally assign its first admin.
+    // CREATE ORGANISATION
     if (action === "create_organisation") {
       const name = String(body.name ?? "").trim();
       const adminUserId = body.adminUserId || null;
 
       if (!name) {
-        return jsonError(
-          "Organisation name is required."
-        );
+        return jsonError("An organisation name is required.");
       }
 
-      const {
-        data: organisation,
-        error: organisationError,
-      } = await supabase
+      const { data: organisation, error } = await supabase
         .from("organisations")
-        .insert({ name })
+        .insert({
+          name,
+          created_by: auth.user.id,
+        })
         .select("*")
         .single();
 
-      if (organisationError) throw organisationError;
+      if (error) throw error;
 
       if (adminUserId) {
-        const {
-          data: targetUser,
-          error: targetError,
-        } = await supabase.auth.admin.getUserById(
-          adminUserId
-        );
-
-        if (targetError || !targetUser.user) {
-          await supabase
-            .from("organisations")
-            .delete()
-            .eq("id", organisation.id);
-
-          return jsonError(
-            "The selected administrator account was not found."
-          );
-        }
-
-        const { error: membershipError } =
-          await supabase
-            .from("organisation_members")
-            .insert({
-              organisation_id: organisation.id,
-              user_id: adminUserId,
-              role: "organisation_admin",
-              status: "active",
-            });
+        const { error: membershipError } = await supabase
+          .from("organisation_members")
+          .insert({
+            user_id: adminUserId,
+            organisation_id: organisation.id,
+            role: "organisation_admin",
+            status: "active",
+            designation: null,
+            department_id: null,
+          });
 
         if (membershipError) {
-          await supabase
-            .from("organisations")
-            .delete()
-            .eq("id", organisation.id);
+          console.error(
+            "Initial organisation admin assignment failed:",
+            membershipError
+          );
 
-          throw membershipError;
+          return jsonError(
+            "The organisation was created, but the initial admin membership could not be assigned: " +
+              membershipError.message,
+            500
+          );
         }
       }
 
       return NextResponse.json({
         success: true,
         organisation,
-        message:
-          "Organisation created successfully.",
+        message: "Organisation created successfully.",
       });
     }
 
-    // Assign a user to an organisation.
+    // ASSIGN MEMBERSHIP
     if (action === "assign_membership") {
       const userId = body.userId;
       const organisationId = body.organisationId;
       const role = body.role as OrganisationRole;
       const designation = body.designation || null;
+      const status = body.status;
       const departmentId = body.departmentId || null;
-      const status = body.status || "active";
 
-      if (
-        !userId ||
-        !organisationId ||
-        !ORGANISATION_ROLES.includes(role)
-      ) {
+      if (!userId || !organisationId) {
         return jsonError(
-          "User, organisation and a valid organisation role are required."
+          "A user and organisation are required."
         );
+      }
+
+      if (!ORGANISATION_ROLES.includes(role)) {
+        return jsonError("Select a valid organisation role.");
       }
 
       if (!MEMBERSHIP_STATUSES.includes(status)) {
-        return jsonError(
-          "Invalid membership status."
-        );
+        return jsonError("Select a valid membership status.");
       }
 
       if (
-        designation &&
+        designation !== null &&
         !DESIGNATIONS.includes(designation)
       ) {
-        return jsonError(
-          "Invalid employee designation."
-        );
+        return jsonError("Select a valid employee designation.");
       }
 
       if (
@@ -542,139 +485,140 @@ export async function POST(request: NextRequest) {
         );
       }
 
-      const {
-        data: existingMembership,
-        error: existingError,
-      } = await supabase
-        .from("organisation_members")
-        .select("id")
-        .eq("user_id", userId)
-        .eq("organisation_id", organisationId)
-        .maybeSingle();
+      const { data: existingMembership, error: existingError } =
+        await supabase
+          .from("organisation_members")
+          .select("id")
+          .eq("user_id", userId)
+          .eq("organisation_id", organisationId)
+          .maybeSingle();
 
       if (existingError) throw existingError;
 
       if (existingMembership) {
         return jsonError(
-          "This user is already a member of this organisation."
+          "This user already belongs to the selected organisation. Update the existing membership instead."
         );
       }
 
-      const { data: membership, error } =
-        await supabase
-          .from("organisation_members")
-          .insert({
-            user_id: userId,
-            organisation_id: organisationId,
-            role,
-            status,
-            designation,
-            department_id: departmentId,
-          })
-          .select("*")
-          .single();
+      if (departmentId) {
+        const { data: department, error: departmentError } =
+          await supabase
+            .from("departments")
+            .select("id, organisation_id")
+            .eq("id", departmentId)
+            .maybeSingle();
+
+        if (departmentError) throw departmentError;
+
+        if (
+          !department ||
+          department.organisation_id !== organisationId
+        ) {
+          return jsonError(
+            "The selected department does not belong to the selected organisation."
+          );
+        }
+      }
+
+      const { data: membership, error } = await supabase
+        .from("organisation_members")
+        .insert({
+          user_id: userId,
+          organisation_id: organisationId,
+          role,
+          status,
+          designation,
+          department_id: departmentId,
+        })
+        .select("*")
+        .single();
 
       if (error) throw error;
 
       return NextResponse.json({
         success: true,
         membership,
-        message:
-          "Organisation membership assigned successfully.",
+        message: "User assigned to the organisation successfully.",
       });
     }
 
-    // Update an existing organisation membership.
+    // UPDATE MEMBERSHIP
     if (action === "update_membership") {
       const membershipId = body.membershipId;
+      const role = body.role as OrganisationRole;
+      const designation = body.designation || null;
+      const status = body.status;
+      const departmentId = body.departmentId || null;
 
       if (!membershipId) {
-        return jsonError(
-          "A membership ID is required."
-        );
+        return jsonError("A membership ID is required.");
       }
 
-      const {
-        data: existingMembership,
-        error: lookupError,
-      } = await supabase
-        .from("organisation_members")
-        .select("*")
-        .eq("id", membershipId)
-        .maybeSingle();
-
-      if (lookupError) throw lookupError;
-
-      if (!existingMembership) {
-        return jsonError(
-          "The organisation membership was not found.",
-          404
-        );
+      if (!ORGANISATION_ROLES.includes(role)) {
+        return jsonError("Select a valid organisation role.");
       }
 
-      const updates: Record<string, any> = {};
-
-      if (body.role !== undefined) {
-        if (
-          !ORGANISATION_ROLES.includes(body.role)
-        ) {
-          return jsonError(
-            "Invalid organisation role."
-          );
-        }
-
-        updates.role = body.role;
+      if (!MEMBERSHIP_STATUSES.includes(status)) {
+        return jsonError("Select a valid membership status.");
       }
-
-      if (body.status !== undefined) {
-        if (
-          !MEMBERSHIP_STATUSES.includes(body.status)
-        ) {
-          return jsonError(
-            "Invalid membership status."
-          );
-        }
-
-        updates.status = body.status;
-      }
-
-      if (body.designation !== undefined) {
-        if (
-          body.designation !== null &&
-          body.designation !== "" &&
-          !DESIGNATIONS.includes(body.designation)
-        ) {
-          return jsonError(
-            "Invalid employee designation."
-          );
-        }
-
-        updates.designation =
-          body.designation || null;
-      }
-
-      const nextRole =
-        updates.role ?? existingMembership.role;
-
-      const nextDesignation =
-        updates.designation !== undefined
-          ? updates.designation
-          : existingMembership.designation;
 
       if (
-        nextRole === "department_head" &&
-        nextDesignation === "MD/CEO"
+        designation !== null &&
+        !DESIGNATIONS.includes(designation)
+      ) {
+        return jsonError("Select a valid employee designation.");
+      }
+
+      if (
+        role === "department_head" &&
+        designation === "MD/CEO"
       ) {
         return jsonError(
           "An MD/CEO cannot be appointed Head of Department."
         );
       }
 
-      if (Object.keys(updates).length === 0) {
-        return jsonError(
-          "No membership changes were supplied."
-        );
+      const { data: currentMembership, error: currentError } =
+        await supabase
+          .from("organisation_members")
+          .select("id, organisation_id")
+          .eq("id", membershipId)
+          .maybeSingle();
+
+      if (currentError) throw currentError;
+
+      if (!currentMembership) {
+        return jsonError("The organisation membership was not found.", 404);
       }
+
+      if (departmentId) {
+        const { data: department, error: departmentError } =
+          await supabase
+            .from("departments")
+            .select("id, organisation_id")
+            .eq("id", departmentId)
+            .maybeSingle();
+
+        if (departmentError) throw departmentError;
+
+        if (
+          !department ||
+          department.organisation_id !==
+            currentMembership.organisation_id
+        ) {
+          return jsonError(
+            "The selected department does not belong to this organisation."
+          );
+        }
+      }
+
+      const updates = {
+        role,
+        designation,
+        status,
+        department_id: departmentId,
+      };
 
       const {
         data: updatedMembership,

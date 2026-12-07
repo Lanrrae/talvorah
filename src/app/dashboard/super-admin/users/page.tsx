@@ -1,4 +1,3 @@
-
 "use client";
 
 import { useCallback, useEffect, useMemo, useState } from "react";
@@ -23,6 +22,13 @@ type Membership = {
 type Organisation = {
   id: string;
   name: string;
+};
+
+type Department = {
+  id: string;
+  organisation_id: string;
+  name: string;
+  created_at?: string | null;
 };
 
 type User = {
@@ -82,6 +88,19 @@ function readable(value: string) {
     .replace(/\b\w/g, (letter) => letter.toUpperCase());
 }
 
+function departmentLabel(department: Department) {
+  if (!department.created_at) return department.name;
+
+  const createdAt = new Date(department.created_at);
+  if (Number.isNaN(createdAt.getTime())) return department.name;
+
+  return `${department.name} — created ${createdAt.toLocaleDateString("en-GB", {
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+  })}`;
+}
+
 function getPlatformRole(user: User): PlatformRole {
   if (
     user.platform_role === "super_admin" ||
@@ -115,6 +134,7 @@ async function postAction(payload: Record<string, unknown>) {
 function UserRow({
   user,
   organisations,
+  departments,
   busy,
   onSaveMembership,
   onAssignMembership,
@@ -122,20 +142,23 @@ function UserRow({
 }: {
   user: User;
   organisations: Organisation[];
+  departments: Department[];
   busy: string;
   onSaveMembership: (
     userId: string,
     organisationId: string,
     role: string,
     designation: string,
-    status: string
+    status: string,
+    departmentId: string
   ) => Promise<void>;
   onAssignMembership: (
     userId: string,
     organisationId: string,
     role: string,
     designation: string,
-    status: string
+    status: string,
+    departmentId: string
   ) => Promise<void>;
   onSetPlatformRole: (
     user: User,
@@ -172,11 +195,15 @@ function UserRow({
   const [status, setStatus] = useState(
     selectedMembership?.status ?? "active"
   );
+  const [departmentId, setDepartmentId] = useState(
+    selectedMembership?.department_id ?? ""
+  );
 
   const [newOrganisationId, setNewOrganisationId] = useState("");
   const [newRole, setNewRole] = useState("employee");
   const [newDesignation, setNewDesignation] = useState("");
   const [newStatus, setNewStatus] = useState("active");
+  const [newDepartmentId, setNewDepartmentId] = useState("");
   const [showAddOrganisation, setShowAddOrganisation] =
     useState(false);
 
@@ -184,10 +211,12 @@ function UserRow({
     setRole(selectedMembership?.role ?? "employee");
     setDesignation(selectedMembership?.designation ?? "");
     setStatus(selectedMembership?.status ?? "active");
+    setDepartmentId(selectedMembership?.department_id ?? "");
   }, [
     selectedMembership?.role,
     selectedMembership?.designation,
     selectedMembership?.status,
+    selectedMembership?.department_id,
     organisationId,
   ]);
 
@@ -197,6 +226,13 @@ function UserRow({
         (membership) =>
           membership.organisation_id === organisation.id
       )
+  );
+
+  const selectedDepartments = departments.filter(
+    (department) => department.organisation_id === organisationId
+  );
+  const newOrganisationDepartments = departments.filter(
+    (department) => department.organisation_id === newOrganisationId
   );
 
   const isAssigned = Boolean(selectedMembership);
@@ -210,7 +246,8 @@ function UserRow({
     (
       role !== selectedMembership?.role ||
       designation !== (selectedMembership?.designation ?? "") ||
-      status !== selectedMembership?.status
+      status !== selectedMembership?.status ||
+      departmentId !== (selectedMembership?.department_id ?? "")
     );
 
   const invalidHeadAppointment =
@@ -410,13 +447,37 @@ function UserRow({
           className={inputClass}
         >
           <option value="">Not set</option>
-
-          {DESIGNATIONS.map((item) => (
+                    {DESIGNATIONS.map((item) => (
             <option key={item} value={item}>
               {item}
             </option>
           ))}
         </select>
+      </td>
+
+      {/* DEPARTMENT */}
+      <td className="min-w-[170px] px-3 py-3">
+        <label className="mb-1 block text-[10px] font-medium text-[var(--ws-muted)]">
+          Department
+        </label>
+        <select
+          value={departmentId}
+          onChange={(event) => setDepartmentId(event.target.value)}
+          disabled={!isAssigned || isBusy || selectedDepartments.length === 0}
+          className={inputClass}
+        >
+          <option value="">No department</option>
+          {selectedDepartments.map((department) => (
+            <option key={department.id} value={department.id}>
+              {departmentLabel(department)}
+            </option>
+          ))}
+        </select>
+        {isAssigned && selectedDepartments.length === 0 && (
+          <p className="mt-1 text-[10px] text-[var(--ws-muted)]">
+            No departments created for this organisation.
+          </p>
+        )}
       </td>
 
       {/* MEMBERSHIP STATUS */}
@@ -462,7 +523,8 @@ function UserRow({
                   organisationId,
                   role,
                   designation,
-                  status
+                  status,
+                  departmentId
                 )
               }
               className={buttonClass}
@@ -496,9 +558,10 @@ function UserRow({
               <div className="mt-2 space-y-2 rounded-lg border border-[var(--ws-border)] bg-[var(--ws-bg)] p-2">
                 <select
                   value={newOrganisationId}
-                  onChange={(event) =>
-                    setNewOrganisationId(event.target.value)
-                  }
+                  onChange={(event) => {
+                    setNewOrganisationId(event.target.value);
+                    setNewDepartmentId("");
+                  }}
                   className={inputClass}
                 >
                   <option value="">Select organisation</option>
@@ -544,6 +607,22 @@ function UserRow({
                 </select>
 
                 <select
+                  value={newDepartmentId}
+                  onChange={(event) =>
+                    setNewDepartmentId(event.target.value)
+                  }
+                  disabled={!newOrganisationId || newOrganisationDepartments.length === 0}
+                  className={inputClass}
+                >
+                  <option value="">No department</option>
+                  {newOrganisationDepartments.map((department) => (
+                    <option key={department.id} value={department.id}>
+                      {departmentLabel(department)}
+                    </option>
+                  ))}
+                </select>
+
+                <select
                   value={newStatus}
                   onChange={(event) =>
                     setNewStatus(event.target.value)
@@ -576,7 +655,8 @@ function UserRow({
                       newOrganisationId,
                       newRole,
                       newDesignation,
-                      newStatus
+                      newStatus,
+                      newDepartmentId
                     )
                   }
                   className={`${buttonClass} w-full`}
@@ -597,6 +677,7 @@ function UserRow({
 export default function SuperAdminUsersPage() {
   const [users, setUsers] = useState<User[]>([]);
   const [organisations, setOrganisations] = useState<Organisation[]>([]);
+  const [departments, setDepartments] = useState<Department[]>([]);
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState("");
@@ -656,6 +737,7 @@ export default function SuperAdminUsersPage() {
 
       setUsers(normalizedUsers);
       setOrganisations(result.organisations ?? []);
+      setDepartments(result.departments ?? []);
     } catch (err) {
       setError(
         err instanceof Error
@@ -807,14 +889,13 @@ export default function SuperAdminUsersPage() {
       setInitialAdminId("");
       setShowCreateOrganisation(false);
     }
-  }
-
-  async function assignMembership(
+  }  async function assignMembership(
     userId: string,
     organisationId: string,
     role: string,
     designation: string,
-    status: string
+    status: string,
+    departmentId: string
   ) {
     const confirmed = window.confirm(
       "Assign this user to the selected organisation with these access settings?"
@@ -831,6 +912,7 @@ export default function SuperAdminUsersPage() {
         role,
         designation: designation || null,
         status,
+        departmentId: departmentId || null,
       },
       "User assigned to the organisation successfully."
     );
@@ -841,7 +923,8 @@ export default function SuperAdminUsersPage() {
     organisationId: string,
     role: string,
     designation: string,
-    status: string
+    status: string,
+    departmentId: string
   ) {
     const user = users.find(
       (item) => item.id === userId
@@ -867,6 +950,7 @@ export default function SuperAdminUsersPage() {
         role,
         designation: designation || null,
         status,
+        departmentId: departmentId || null,
       },
       "Organisation membership updated successfully."
     );
@@ -1097,7 +1181,7 @@ export default function SuperAdminUsersPage() {
           </div>
         ) : (
           <div className="w-full overflow-x-auto">
-            <table className="w-full min-w-[1120px] table-fixed border-collapse text-left">
+            <table className="w-full min-w-[1320px] table-fixed border-collapse text-left">
               <thead className="bg-[var(--ws-bg)]">
                 <tr className="border-b border-[var(--ws-border)]">
                   {[
@@ -1106,6 +1190,7 @@ export default function SuperAdminUsersPage() {
                     "Organisation",
                     "Organisation role",
                     "Designation",
+                    "Department",
                     "Status",
                     "Actions",
                   ].map((heading) => (
@@ -1125,6 +1210,7 @@ export default function SuperAdminUsersPage() {
                     key={user.id}
                     user={user}
                     organisations={organisations}
+                    departments={departments}
                     busy={busy}
                     onSaveMembership={updateMembership}
                     onAssignMembership={assignMembership}
