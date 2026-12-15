@@ -224,14 +224,29 @@ export async function GET() {
             ) ?? null,
         }));
 
+      const profileName =
+        typeof profile?.full_name === "string"
+          ? profile.full_name.trim()
+          : "";
+
+      const metadataFullName =
+        typeof authUser.user_metadata?.full_name === "string"
+          ? authUser.user_metadata.full_name.trim()
+          : "";
+
+      const metadataName =
+        typeof authUser.user_metadata?.name === "string"
+          ? authUser.user_metadata.name.trim()
+          : "";
+
       return {
         id: authUser.id,
         user_id: authUser.id,
         email: authUser.email ?? "",
         full_name:
-          profile?.full_name ??
-          authUser.user_metadata?.full_name ??
-          authUser.user_metadata?.name ??
+          profileName ||
+          metadataFullName ||
+          metadataName ||
           "",
         phone: profile?.phone ?? "",
         avatar_url: profile?.avatar_url ?? "",

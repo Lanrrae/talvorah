@@ -167,21 +167,15 @@ function UserRow({
 }) {
   const currentPlatformRole = getPlatformRole(user);
 
-  // Platform role changes remain local until Save is clicked.
   const [pendingPlatformRole, setPendingPlatformRole] =
     useState<PlatformRole>(currentPlatformRole);
-
-  useEffect(() => {
-    setPendingPlatformRole(currentPlatformRole);
-  }, [currentPlatformRole]);
 
   const [organisationId, setOrganisationId] = useState(
     user.memberships[0]?.organisation_id ?? ""
   );
 
   const selectedMembership = user.memberships.find(
-    (membership) =>
-      membership.organisation_id === organisationId
+    (item) => item.organisation_id === organisationId
   );
 
   const [role, setRole] = useState(
@@ -195,6 +189,7 @@ function UserRow({
   const [status, setStatus] = useState(
     selectedMembership?.status ?? "active"
   );
+
   const [departmentId, setDepartmentId] = useState(
     selectedMembership?.department_id ?? ""
   );
@@ -204,8 +199,12 @@ function UserRow({
   const [newDesignation, setNewDesignation] = useState("");
   const [newStatus, setNewStatus] = useState("active");
   const [newDepartmentId, setNewDepartmentId] = useState("");
-  const [showAddOrganisation, setShowAddOrganisation] =
-    useState(false);
+  const [showAddOrganisation, setShowAddOrganisation] = useState(false);
+  const [expanded, setExpanded] = useState(false);
+
+  useEffect(() => {
+    setPendingPlatformRole(currentPlatformRole);
+  }, [currentPlatformRole]);
 
   useEffect(() => {
     setRole(selectedMembership?.role ?? "employee");
@@ -221,81 +220,86 @@ function UserRow({
   ]);
 
   const availableOrganisations = organisations.filter(
-    (organisation) =>
+    (org) =>
       !user.memberships.some(
-        (membership) =>
-          membership.organisation_id === organisation.id
+        (membership) => membership.organisation_id === org.id
       )
   );
 
   const selectedDepartments = departments.filter(
-    (department) => department.organisation_id === organisationId
+    (item) => item.organisation_id === organisationId
   );
+
   const newOrganisationDepartments = departments.filter(
-    (department) => department.organisation_id === newOrganisationId
+    (item) => item.organisation_id === newOrganisationId
   );
 
   const isAssigned = Boolean(selectedMembership);
   const isBusy = busy !== "";
-
   const platformRoleChanged =
     pendingPlatformRole !== currentPlatformRole;
 
   const membershipChanged =
     Boolean(selectedMembership) &&
-    (
-      role !== selectedMembership?.role ||
+    (role !== selectedMembership?.role ||
       designation !== (selectedMembership?.designation ?? "") ||
       status !== selectedMembership?.status ||
-      departmentId !== (selectedMembership?.department_id ?? "")
-    );
+      departmentId !== (selectedMembership?.department_id ?? ""));
 
   const invalidHeadAppointment =
     role === "department_head" && designation === "MD/CEO";
 
   const invalidNewHeadAppointment =
-    newRole === "department_head" &&
-    newDesignation === "MD/CEO";
-
-  function cancelPlatformRoleChange() {
-    setPendingPlatformRole(currentPlatformRole);
-  }
+    newRole === "department_head" && newDesignation === "MD/CEO";
 
   async function savePlatformRole() {
     if (!platformRoleChanged) return;
 
-    const isRemoval =
-      pendingPlatformRole === "regular_account";
+    const isRemoval = pendingPlatformRole === "regular_account";
 
     const description = isRemoval
-      ? `Remove the elevated platform role from ${
-          user.full_name || user.email
-        }? The account will become a Regular Account. Existing organisation memberships will remain unchanged.`
-      : `Change ${
-          user.full_name || user.email
-        } from ${readable(currentPlatformRole)} to ${readable(
-          pendingPlatformRole
-        )}?`;
+      ? `Remove the elevated platform role from ${user.full_name || user.email}? The account will become a Regular Account. Existing organisation memberships will remain unchanged.`
+      : `Change ${user.full_name || user.email} from ${readable(currentPlatformRole)} to ${readable(pendingPlatformRole)}?`;
 
     if (!window.confirm(description)) return;
 
     await onSetPlatformRole(user, pendingPlatformRole);
   }
 
+  const displayName = user.full_name?.trim() || "Name not provided";
+
+  const initials = (
+    user.full_name?.trim() ||
+    user.email ||
+    "U"
+  )
+    .charAt(0)
+    .toUpperCase();
+
   return (
-    <tr className="border-b border-[var(--ws-border)] align-middle last:border-0">
-      <td className="min-w-[200px] px-3 py-3">
-        <div className="flex items-start gap-3">
-          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-emerald-500/10 text-sm font-bold text-emerald-600">
-            {(user.full_name || user.email || "U")
-              .charAt(0)
-              .toUpperCase()}
+    <article className="rounded-2xl border border-[var(--ws-border)] bg-[var(--ws-surface)] p-4 sm:p-5">
+      <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex min-w-0 items-center gap-3">
+          <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-emerald-500/10 text-base font-bold text-emerald-600">
+            {initials}
           </div>
 
           <div className="min-w-0">
-            <p className="font-semibold text-[var(--ws-text)]">
-              {user.full_name || "Name not provided"}
-            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <h3 className="truncate font-semibold text-[var(--ws-text)]">
+                {displayName}
+              </h3>
+
+              <span
+                className={`rounded-full px-2 py-1 text-[10px] font-semibold ${
+                  user.email_confirmed
+                    ? "bg-emerald-500/10 text-emerald-600"
+                    : "bg-amber-500/10 text-amber-600"
+                }`}
+              >
+                {user.email_confirmed ? "Verified" : "Unverified"}
+              </span>
+            </div>
 
             <p className="mt-1 break-all text-xs text-[var(--ws-muted)]">
               {user.email || "No email address"}
@@ -308,369 +312,430 @@ function UserRow({
             )}
 
             <div className="mt-2 flex flex-wrap gap-1.5">
-              <span
-                className={`rounded-full px-2 py-1 text-[10px] ${
-                  user.email_confirmed
-                    ? "bg-emerald-500/10 text-emerald-600"
-                    : "bg-amber-500/10 text-amber-600"
-                }`}
-              >
-                {user.email_confirmed
-                  ? "Verified"
-                  : "Unverified"}
+              <span className="rounded-full bg-slate-500/10 px-2.5 py-1 text-[10px] font-medium text-[var(--ws-muted)]">
+                Platform: {readable(currentPlatformRole)}
               </span>
+
+              {user.memberships.map((membership) => (
+                <span
+                  key={membership.id || membership.organisation_id}
+                  className="rounded-full bg-emerald-500/10 px-2.5 py-1 text-[10px] font-medium text-emerald-600"
+                >
+                  {membership.organisation_name}
+                </span>
+              ))}
+
+              {user.memberships.length === 0 && (
+                <span className="rounded-full bg-amber-500/10 px-2.5 py-1 text-[10px] text-amber-600">
+                  No organisation assigned
+                </span>
+              )}
             </div>
           </div>
         </div>
-      </td>
 
-      {/* PLATFORM ROLE */}
-      <td className="min-w-[190px] px-3 py-3">
-        <label className="mb-1 block text-[10px] font-medium text-[var(--ws-muted)]">
-          Platform account type
-        </label>
-
-        <select
-          value={pendingPlatformRole}
-          onChange={(event) =>
-            setPendingPlatformRole(
-              event.target.value as PlatformRole
-            )
-          }
-          disabled={isBusy}
-          className={inputClass}
+        <button
+          type="button"
+          onClick={() => setExpanded((value) => !value)}
+          className={`${secondaryButtonClass} shrink-0`}
         >
-          {PLATFORM_ROLES.map((item) => (
-            <option key={item.value} value={item.value}>
-              {item.label}
-            </option>
-          ))}
-        </select>
+          {expanded ? "Close account settings" : "Manage account"}
+          <span className="ml-1">{expanded ? "−" : "+"}</span>
+        </button>
+      </div>
 
-        <p className="mt-1.5 text-[10px] text-[var(--ws-muted)]">
-          {currentPlatformRole === "super_admin"
-            ? "Full platform control"
-            : currentPlatformRole === "admin"
-              ? "Platform administration"
-              : currentPlatformRole === "editor"
-                ? "Approved content management"
-                : "Organisation-based access"}
-        </p>
+      {expanded && (
+        <div className="mt-5 border-t border-[var(--ws-border)] pt-5">
+          <div className="grid gap-5 xl:grid-cols-2">
+            <section className="rounded-xl border border-[var(--ws-border)] p-4">
+              <div className="mb-3">
+                <h4 className="text-sm font-semibold text-[var(--ws-text)]">
+                  Platform access
+                </h4>
 
-        {platformRoleChanged && (
-          <div className="mt-3 space-y-2 rounded-lg border border-amber-500/30 bg-amber-500/5 p-2">
-            <p className="text-[10px] font-semibold text-amber-600">
-              Unsaved role change
-            </p>
-
-            <button
-              type="button"
-              onClick={() => void savePlatformRole()}
-              disabled={isBusy}
-              className={`${buttonClass} w-full`}
-            >
-              {busy === `platform-role-${user.id}`
-                ? "Saving..."
-                : "Save role"}
-            </button>
-
-            <button
-              type="button"
-              onClick={cancelPlatformRoleChange}
-              disabled={isBusy}
-              className={`${secondaryButtonClass} w-full`}
-            >
-              Cancel
-            </button>
-          </div>
-        )}
-      </td>
-
-      {/* ORGANISATION */}
-      <td className="min-w-[155px] px-3 py-3">
-        <label className="mb-1 block text-[10px] font-medium text-[var(--ws-muted)]">
-          Organisation
-        </label>
-
-        <select
-          value={organisationId}
-          onChange={(event) =>
-            setOrganisationId(event.target.value)
-          }
-          className={inputClass}
-        >
-          <option value="">No organisation</option>
-
-          {user.memberships.map((membership) => (
-            <option
-              key={membership.organisation_id}
-              value={membership.organisation_id}
-            >
-              {membership.organisation_name}
-            </option>
-          ))}
-        </select>
-      </td>
-
-      {/* ORGANISATION ROLE */}
-      <td className="min-w-[155px] px-3 py-3">
-        <label className="mb-1 block text-[10px] font-medium text-[var(--ws-muted)]">
-          Organisation role
-        </label>
-
-        <select
-          value={role}
-          onChange={(event) => setRole(event.target.value)}
-          disabled={!isAssigned || isBusy}
-          className={inputClass}
-        >
-          {ORGANISATION_ROLES.map((item) => (
-            <option key={item.value} value={item.value}>
-              {item.label}
-            </option>
-          ))}
-        </select>
-      </td>
-
-      {/* DESIGNATION */}
-      <td className="min-w-[150px] px-3 py-3">
-        <label className="mb-1 block text-[10px] font-medium text-[var(--ws-muted)]">
-          Designation
-        </label>
-
-        <select
-          value={designation}
-          onChange={(event) =>
-            setDesignation(event.target.value)
-          }
-          disabled={!isAssigned || isBusy}
-          className={inputClass}
-        >
-          <option value="">Not set</option>
-                    {DESIGNATIONS.map((item) => (
-            <option key={item} value={item}>
-              {item}
-            </option>
-          ))}
-        </select>
-      </td>
-
-      {/* DEPARTMENT */}
-      <td className="min-w-[170px] px-3 py-3">
-        <label className="mb-1 block text-[10px] font-medium text-[var(--ws-muted)]">
-          Department
-        </label>
-        <select
-          value={departmentId}
-          onChange={(event) => setDepartmentId(event.target.value)}
-          disabled={!isAssigned || isBusy || selectedDepartments.length === 0}
-          className={inputClass}
-        >
-          <option value="">No department</option>
-          {selectedDepartments.map((department) => (
-            <option key={department.id} value={department.id}>
-              {departmentLabel(department)}
-            </option>
-          ))}
-        </select>
-        {isAssigned && selectedDepartments.length === 0 && (
-          <p className="mt-1 text-[10px] text-[var(--ws-muted)]">
-            No departments created for this organisation.
-          </p>
-        )}
-      </td>
-
-      {/* MEMBERSHIP STATUS */}
-      <td className="min-w-[125px] px-3 py-3">
-        <label className="mb-1 block text-[10px] font-medium text-[var(--ws-muted)]">
-          Membership status
-        </label>
-
-        <select
-          value={status}
-          onChange={(event) => setStatus(event.target.value)}
-          disabled={!isAssigned || isBusy}
-          className={inputClass}
-        >
-          {STATUSES.map((item) => (
-            <option key={item} value={item}>
-              {readable(item)}
-            </option>
-          ))}
-        </select>
-      </td>
-
-      {/* ACTIONS */}
-      <td className="min-w-[170px] px-3 py-3">
-        {isAssigned ? (
-          <div className="space-y-2">
-            {invalidHeadAppointment && (
-              <p className="text-[11px] text-red-500">
-                MD/CEO cannot be appointed Head of Department.
-              </p>
-            )}
-
-            <button
-              type="button"
-              disabled={
-                isBusy ||
-                !membershipChanged ||
-                invalidHeadAppointment
-              }
-              onClick={() =>
-                void onSaveMembership(
-                  user.id,
-                  organisationId,
-                  role,
-                  designation,
-                  status,
-                  departmentId
-                )
-              }
-              className={buttonClass}
-            >
-              {busy === `update-${user.id}-${organisationId}`
-                ? "Saving..."
-                : "Save membership"}
-            </button>
-          </div>
-        ) : (
-          <p className="text-xs text-[var(--ws-muted)]">
-            No organisation membership assigned.
-          </p>
-        )}
-
-        {availableOrganisations.length > 0 && (
-          <div className="mt-2">
-            <button
-              type="button"
-              onClick={() =>
-                setShowAddOrganisation((current) => !current)
-              }
-              className="text-xs font-semibold text-emerald-500 hover:text-emerald-400"
-            >
-              {showAddOrganisation
-                ? "− Close"
-                : "+ Add organisation"}
-            </button>
-
-            {showAddOrganisation && (
-              <div className="mt-2 space-y-2 rounded-lg border border-[var(--ws-border)] bg-[var(--ws-bg)] p-2">
-                <select
-                  value={newOrganisationId}
-                  onChange={(event) => {
-                    setNewOrganisationId(event.target.value);
-                    setNewDepartmentId("");
-                  }}
-                  className={inputClass}
-                >
-                  <option value="">Select organisation</option>
-
-                  {availableOrganisations.map((organisation) => (
-                    <option
-                      key={organisation.id}
-                      value={organisation.id}
-                    >
-                      {organisation.name}
-                    </option>
-                  ))}
-                </select>
-
-                <select
-                  value={newRole}
-                  onChange={(event) =>
-                    setNewRole(event.target.value)
-                  }
-                  className={inputClass}
-                >
-                  {ORGANISATION_ROLES.map((item) => (
-                    <option key={item.value} value={item.value}>
-                      {item.label}
-                    </option>
-                  ))}
-                </select>
-
-                <select
-                  value={newDesignation}
-                  onChange={(event) =>
-                    setNewDesignation(event.target.value)
-                  }
-                  className={inputClass}
-                >
-                  <option value="">Designation not set</option>
-
-                  {DESIGNATIONS.map((item) => (
-                    <option key={item} value={item}>
-                      {item}
-                    </option>
-                  ))}
-                </select>
-
-                <select
-                  value={newDepartmentId}
-                  onChange={(event) =>
-                    setNewDepartmentId(event.target.value)
-                  }
-                  disabled={!newOrganisationId || newOrganisationDepartments.length === 0}
-                  className={inputClass}
-                >
-                  <option value="">No department</option>
-                  {newOrganisationDepartments.map((department) => (
-                    <option key={department.id} value={department.id}>
-                      {departmentLabel(department)}
-                    </option>
-                  ))}
-                </select>
-
-                <select
-                  value={newStatus}
-                  onChange={(event) =>
-                    setNewStatus(event.target.value)
-                  }
-                  className={inputClass}
-                >
-                  {STATUSES.map((item) => (
-                    <option key={item} value={item}>
-                      {readable(item)}
-                    </option>
-                  ))}
-                </select>
-
-                {invalidNewHeadAppointment && (
-                  <p className="text-[11px] text-red-500">
-                    MD/CEO cannot be appointed Head of Department.
-                  </p>
-                )}
-
-                <button
-                  type="button"
-                  disabled={
-                    isBusy ||
-                    !newOrganisationId ||
-                    invalidNewHeadAppointment
-                  }
-                  onClick={() =>
-                    void onAssignMembership(
-                      user.id,
-                      newOrganisationId,
-                      newRole,
-                      newDesignation,
-                      newStatus,
-                      newDepartmentId
-                    )
-                  }
-                  className={`${buttonClass} w-full`}
-                >
-                  {busy === `assign-${user.id}-${newOrganisationId}`
-                    ? "Assigning..."
-                    : "Assign"}
-                </button>
+                <p className="mt-1 text-xs text-[var(--ws-muted)]">
+                  Controls access to Talvorah itself, independently of
+                  organisation permissions.
+                </p>
               </div>
-            )}
+
+              <label className="mb-1.5 block text-xs font-medium text-[var(--ws-muted)]">
+                Platform account type
+              </label>
+
+              <select
+                value={pendingPlatformRole}
+                onChange={(e) =>
+                  setPendingPlatformRole(
+                    e.target.value as PlatformRole
+                  )
+                }
+                disabled={
+                  isBusy || currentPlatformRole === "super_admin"
+                }
+                className={inputClass}
+              >
+                {PLATFORM_ROLES.map((item) => (
+                  <option key={item.value} value={item.value}>
+                    {item.label}
+                  </option>
+                ))}
+              </select>
+
+              {currentPlatformRole === "super_admin" && (
+                <p className="mt-2 text-xs text-amber-600">
+                  Super Admin access is protected and cannot be downgraded
+                  here.
+                </p>
+              )}
+
+              {platformRoleChanged && (
+                <div className="mt-3 flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void savePlatformRole()}
+                    disabled={isBusy}
+                    className={buttonClass}
+                  >
+                    {busy === `platform-role-${user.id}`
+                      ? "Saving..."
+                      : "Save platform role"}
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPendingPlatformRole(currentPlatformRole)
+                    }
+                    disabled={isBusy}
+                    className={secondaryButtonClass}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              )}
+            </section>
+
+            <section className="rounded-xl border border-[var(--ws-border)] p-4">
+              <div className="mb-3">
+                <h4 className="text-sm font-semibold text-[var(--ws-text)]">
+                  Organisation membership
+                </h4>
+
+                <p className="mt-1 text-xs text-[var(--ws-muted)]">
+                  Choose an organisation to review or update this user’s role,
+                  designation and department.
+                </p>
+              </div>
+
+              <label className="mb-1.5 block text-xs font-medium text-[var(--ws-muted)]">
+                Organisation
+              </label>
+
+              <select
+                value={organisationId}
+                onChange={(e) => setOrganisationId(e.target.value)}
+                className={inputClass}
+              >
+                <option value="">Select an assigned organisation</option>
+
+                {user.memberships.map((item) => (
+                  <option
+                    key={item.organisation_id}
+                    value={item.organisation_id}
+                  >
+                    {item.organisation_name}
+                  </option>
+                ))}
+              </select>
+
+              {isAssigned ? (
+                <div className="mt-4 grid gap-3 sm:grid-cols-2">
+                  <label>
+                    <span className="mb-1.5 block text-xs text-[var(--ws-muted)]">
+                      Organisation role
+                    </span>
+
+                    <select
+                      value={role}
+                      onChange={(e) => setRole(e.target.value)}
+                      disabled={isBusy}
+                      className={inputClass}
+                    >
+                      {ORGANISATION_ROLES.map((item) => (
+                        <option key={item.value} value={item.value}>
+                          {item.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <label>
+                    <span className="mb-1.5 block text-xs text-[var(--ws-muted)]">
+                      Designation
+                    </span>
+
+                    <select
+                      value={designation}
+                      onChange={(e) => setDesignation(e.target.value)}
+                      disabled={isBusy}
+                      className={inputClass}
+                    >
+                      <option value="">Not set</option>
+
+                      {DESIGNATIONS.map((item) => (
+                        <option key={item} value={item}>
+                          {item}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <label>
+                    <span className="mb-1.5 block text-xs text-[var(--ws-muted)]">
+                      Department
+                    </span>
+
+                    <select
+                      value={departmentId}
+                      onChange={(e) => setDepartmentId(e.target.value)}
+                      disabled={
+                        isBusy || selectedDepartments.length === 0
+                      }
+                      className={inputClass}
+                    >
+                      <option value="">No department</option>
+
+                      {selectedDepartments.map((item) => (
+                        <option key={item.id} value={item.id}>
+                          {departmentLabel(item)}
+                        </option>
+                      ))}
+                    </select>
+
+                    {selectedDepartments.length === 0 && (
+                      <span className="mt-1 block text-[10px] text-[var(--ws-muted)]">
+                        No departments exist for this organisation.
+                      </span>
+                    )}
+                  </label>
+
+                  <label>
+                    <span className="mb-1.5 block text-xs text-[var(--ws-muted)]">
+                      Membership status
+                    </span>
+
+                    <select
+                      value={status}
+                      onChange={(e) => setStatus(e.target.value)}
+                      disabled={isBusy}
+                      className={inputClass}
+                    >
+                      {STATUSES.map((item) => (
+                        <option key={item} value={item}>
+                          {readable(item)}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  {invalidHeadAppointment && (
+                    <p className="sm:col-span-2 text-xs text-red-500">
+                      An MD/CEO cannot be appointed Head of Department.
+                    </p>
+                  )}
+
+                  <div className="sm:col-span-2">
+                    <button
+                      type="button"
+                      disabled={
+                        isBusy ||
+                        !membershipChanged ||
+                        invalidHeadAppointment
+                      }
+                      onClick={() =>
+                        void onSaveMembership(
+                          user.id,
+                          organisationId,
+                          role,
+                          designation,
+                          status,
+                          departmentId
+                        )
+                      }
+                      className={buttonClass}
+                    >
+                      {busy === `update-${user.id}-${organisationId}`
+                        ? "Saving..."
+                        : "Save membership changes"}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <p className="mt-3 text-xs text-[var(--ws-muted)]">
+                  This account has no membership in the selected organisation.
+                </p>
+              )}
+            </section>
           </div>
-        )}
-      </td>
-    </tr>
+
+          {availableOrganisations.length > 0 && (
+            <section className="mt-4 rounded-xl border border-dashed border-[var(--ws-border)] p-4">
+              <button
+                type="button"
+                onClick={() =>
+                  setShowAddOrganisation((value) => !value)
+                }
+                className="text-sm font-semibold text-emerald-600"
+              >
+                {showAddOrganisation
+                  ? "− Cancel organisation assignment"
+                  : "+ Assign user to another organisation"}
+              </button>
+
+              {showAddOrganisation && (
+                <div className="mt-4 grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+                  <label>
+                    <span className="mb-1.5 block text-xs text-[var(--ws-muted)]">
+                      Organisation
+                    </span>
+
+                    <select
+                      value={newOrganisationId}
+                      onChange={(e) => {
+                        setNewOrganisationId(e.target.value);
+                        setNewDepartmentId("");
+                      }}
+                      className={inputClass}
+                    >
+                      <option value="">Select organisation</option>
+
+                      {availableOrganisations.map((item) => (
+                        <option key={item.id} value={item.id}>
+                          {item.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <label>
+                    <span className="mb-1.5 block text-xs text-[var(--ws-muted)]">
+                      Organisation role
+                    </span>
+
+                    <select
+                      value={newRole}
+                      onChange={(e) => setNewRole(e.target.value)}
+                      className={inputClass}
+                    >
+                      {ORGANISATION_ROLES.map((item) => (
+                        <option key={item.value} value={item.value}>
+                          {item.label}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <label>
+                    <span className="mb-1.5 block text-xs text-[var(--ws-muted)]">
+                      Designation
+                    </span>
+
+                    <select
+                      value={newDesignation}
+                      onChange={(e) => setNewDesignation(e.target.value)}
+                      className={inputClass}
+                    >
+                      <option value="">Not set</option>
+
+                      {DESIGNATIONS.map((item) => (
+                        <option key={item} value={item}>
+                          {item}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <label>
+                    <span className="mb-1.5 block text-xs text-[var(--ws-muted)]">
+                      Department
+                    </span>
+
+                    <select
+                      value={newDepartmentId}
+                      onChange={(e) => setNewDepartmentId(e.target.value)}
+                      disabled={
+                        !newOrganisationId ||
+                        newOrganisationDepartments.length === 0
+                      }
+                      className={inputClass}
+                    >
+                      <option value="">No department</option>
+
+                      {newOrganisationDepartments.map((item) => (
+                        <option key={item.id} value={item.id}>
+                          {departmentLabel(item)}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <label>
+                    <span className="mb-1.5 block text-xs text-[var(--ws-muted)]">
+                      Membership status
+                    </span>
+
+                    <select
+                      value={newStatus}
+                      onChange={(e) => setNewStatus(e.target.value)}
+                      className={inputClass}
+                    >
+                      {STATUSES.map((item) => (
+                        <option key={item} value={item}>
+                          {readable(item)}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+
+                  <div className="flex items-end">
+                    <button
+                      type="button"
+                      disabled={
+                        isBusy ||
+                        !newOrganisationId ||
+                        invalidNewHeadAppointment
+                      }
+                      onClick={() =>
+                        void onAssignMembership(
+                          user.id,
+                          newOrganisationId,
+                          newRole,
+                          newDesignation,
+                          newStatus,
+                          newDepartmentId
+                        )
+                      }
+                      className={`${buttonClass} w-full`}
+                    >
+                      {busy === `assign-${user.id}-${newOrganisationId}`
+                        ? "Assigning..."
+                        : "Assign organisation"}
+                    </button>
+                  </div>
+
+                  {invalidNewHeadAppointment && (
+                    <p className="sm:col-span-2 xl:col-span-3 text-xs text-red-500">
+                      An MD/CEO cannot be appointed Head of Department.
+                    </p>
+                  )}
+                </div>
+              )}
+            </section>
+          )}
+        </div>
+      )}
+    </article>
   );
 }
 
@@ -889,7 +954,9 @@ export default function SuperAdminUsersPage() {
       setInitialAdminId("");
       setShowCreateOrganisation(false);
     }
-  }  async function assignMembership(
+  }
+
+  async function assignMembership(
     userId: string,
     organisationId: string,
     role: string,
@@ -1180,45 +1247,19 @@ export default function SuperAdminUsersPage() {
               : "No registered accounts found."}
           </div>
         ) : (
-          <div className="w-full overflow-x-auto">
-            <table className="w-full min-w-[1320px] table-fixed border-collapse text-left">
-              <thead className="bg-[var(--ws-bg)]">
-                <tr className="border-b border-[var(--ws-border)]">
-                  {[
-                    "Account",
-                    "Platform account type",
-                    "Organisation",
-                    "Organisation role",
-                    "Designation",
-                    "Department",
-                    "Status",
-                    "Actions",
-                  ].map((heading) => (
-                    <th
-                      key={heading}
-                      className="px-3 py-3 text-[10px] font-bold uppercase tracking-wider text-[var(--ws-muted)]"
-                    >
-                      {heading}
-                    </th>
-                  ))}
-                </tr>
-              </thead>
-
-              <tbody>
-                {filteredUsers.map((user) => (
-                  <UserRow
-                    key={user.id}
-                    user={user}
-                    organisations={organisations}
-                    departments={departments}
-                    busy={busy}
-                    onSaveMembership={updateMembership}
-                    onAssignMembership={assignMembership}
-                    onSetPlatformRole={setPlatformRole}
-                  />
-                ))}
-              </tbody>
-            </table>
+          <div className="space-y-3 p-3 sm:p-4">
+            {filteredUsers.map((user) => (
+              <UserRow
+                key={user.id}
+                user={user}
+                organisations={organisations}
+                departments={departments}
+                busy={busy}
+                onSaveMembership={updateMembership}
+                onAssignMembership={assignMembership}
+                onSetPlatformRole={setPlatformRole}
+              />
+            ))}
           </div>
         )}
 

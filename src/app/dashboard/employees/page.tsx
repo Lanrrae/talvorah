@@ -7,28 +7,58 @@ import Link from "next/link";
 import { createClient } from "@/utils/supabase/client";
 
 type Employee = {
+  id: string;
   user_id: string;
   role: string;
   status: string;
-  created_at: string;
+  joined_at: string | null;
+  department_id: string | null;
+};
+
+type EmployeeProfile = {
+  id: string;
+  full_name: string | null;
+  job_title: string | null;
+  avatar_url: string | null;
+  official_email: string | null;
+};
+
+type Department = {
+  id: string;
+  name: string;
+  organisation_id: string;
 };
 
 export default function EmployeesPage() {
   const supabase = useMemo(() => createClient(), []);
 
   const [employees, setEmployees] = useState<Employee[]>([]);
+  const [profiles, setProfiles] = useState<Record<string, EmployeeProfile>>({});
+  const [departments, setDepartments] = useState<Department[]>([]);
+  const [departmentSelections, setDepartmentSelections] = useState<
+    Record<string, string>
+  >({});
   const [organisationId, setOrganisationId] = useState("");
   const [actorMemberId, setActorMemberId] = useState<string | null>(null);
+  const [actorRole, setActorRole] = useState("");
   const [isPlatformSuperAdmin, setIsPlatformSuperAdmin] = useState(false);
 
+  const [firstName, setFirstName] = useState("");
+  const [lastName, setLastName] = useState("");
   const [email, setEmail] = useState("");
   const [role, setRole] = useState("employee");
   const [search, setSearch] = useState("");
   const [loading, setLoading] = useState(true);
   const [sending, setSending] = useState(false);
+  const [savingMembershipId, setSavingMembershipId] = useState<string | null>(
+    null
+  );
   const [showInvite, setShowInvite] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
+
+  const canManageDepartments =
+    isPlatformSuperAdmin || actorRole === "organisation_admin";
 
   const getSelectedOrganisation = () => {
     if (typeof window === "undefined") return "";
@@ -49,6 +79,8 @@ export default function EmployeesPage() {
 
       if (!user) {
         setEmployees([]);
+        setProfiles({});
+        setDepartments([]);
         setError("Please log in to view your organisation's employees.");
         return;
       }
@@ -65,9 +97,14 @@ export default function EmployeesPage() {
 
       if (!selectedOrg) {
         setEmployees([]);
+        setProfiles({});
+        setDepartments([]);
         setOrganisationId("");
         setActorMemberId(null);
-        setError("Please select an organisation using the organisation switcher.");
+        setActorRole("");
+        setError(
+          "Please select an organisation using the organisation switcher."
+        );
         return;
       }
 
@@ -85,25 +122,77 @@ export default function EmployeesPage() {
 
       if (!platformAdmin && !membership) {
         setEmployees([]);
+        setProfiles({});
+        setDepartments([]);
         setActorMemberId(null);
+        setActorRole("");
         setError("You do not have an active membership in this organisation.");
         return;
       }
 
       setActorMemberId(membership?.id || null);
+      setActorRole(membership?.role || "");
 
-      const { data, error: employeesError } = await supabase
-        .from("organisation_members")
-        .select("user_id, role, status, created_at")
-        .eq("organisation_id", selectedOrg)
-        .order("created_at", { ascending: false });
+      const [employeesResult, departmentsResult] = await Promise.all([
+        supabase
+          .from("organisation_members")
+          .select("id, user_id, role, status, joined_at, department_id")
+          .eq("organisation_id", selectedOrg)
+          .order("joined_at", { ascending: false, nullsFirst: false }),
 
-      if (employeesError) throw employeesError;
+        supabase
+          .from("departments")
+          .select("id, name, organisation_id")
+          .eq("organisation_id", selectedOrg)
+          .order("name", { ascending: true }),
+      ]);
 
-      setEmployees(data || []);
+      if (employeesResult.error) throw employeesResult.error;
+      if (departmentsResult.error) throw departmentsResult.error;
+
+      const loadedEmployees = (employeesResult.data || []) as Employee[];
+      const loadedDepartments = (departmentsResult.data || []) as Department[];
+
+      setEmployees(loadedEmployees);
+      setDepartments(loadedDepartments);
+
+      const selections: Record<string, string> = {};
+      for (const employee of loadedEmployees) {
+        selections[employee.user_id] = employee.department_id || "";
+      }
+      setDepartmentSelections(selections);
+
+      const userIds = [
+        ...new Set(loadedEmployees.map((employee) => employee.user_id)),
+      ];
+
+      if (userIds.length === 0) {
+        setProfiles({});
+        return;
+      }
+
+      const { data: profileData, error: profileError } = await supabase
+        .from("profiles")
+        .select("id, full_name, job_title, avatar_url, official_email")
+        .in("id", userIds);
+
+      if (profileError) {
+        console.error("Employee profile loading error:", profileError);
+        setProfiles({});
+      } else {
+        const profileMap: Record<string, EmployeeProfile> = {};
+
+        for (const profile of (profileData || []) as EmployeeProfile[]) {
+          profileMap[profile.id] = profile;
+        }
+
+        setProfiles(profileMap);
+      }
     } catch (err) {
       console.error("Employees loading error:", err);
       setEmployees([]);
+      setProfiles({});
+      setDepartments([]);
       setError(
         err instanceof Error
           ? err.message
@@ -115,12 +204,12 @@ export default function EmployeesPage() {
   }, [supabase]);
 
   useEffect(() => {
-    loadEmployees();
+    void loadEmployees();
 
     const handleOrganisationChange = () => {
       setMessage("");
       setError("");
-      loadEmployees();
+      void loadEmployees();
     };
 
     window.addEventListener(
@@ -136,11 +225,110 @@ export default function EmployeesPage() {
     };
   }, [loadEmployees]);
 
+  function employeeName(employee: Employee) {
+    const profile = profiles[employee.user_id];
+
+    return (
+      profile?.full_name?.trim() ||
+      profile?.official_email ||
+      `Employee ${employee.user_id.slice(0, 8)}`
+    );
+  }
+
+  function employeeEmail(employee: Employee) {
+    return profiles[employee.user_id]?.official_email || "";
+  }
+
+  function employeeDesignation(employee: Employee) {
+    return profiles[employee.user_id]?.job_title || "";
+  }
+
+  function departmentName(departmentId: string | null) {
+    if (!departmentId) return "Unassigned";
+    return departments.find((department) => department.id === departmentId)
+      ?.name || "Department unavailable";
+  }
+
+  function formatJoinedDate(value: string | null) {
+    if (!value) return "Not available";
+
+    const date = new Date(value);
+
+    if (Number.isNaN(date.getTime())) return "Not available";
+
+    return date.toLocaleDateString();
+  }
+
+  async function saveDepartment(employee: Employee) {
+    if (!organisationId || !canManageDepartments) return;
+
+    const selectedDepartmentId =
+      departmentSelections[employee.user_id] || null;
+
+    if (selectedDepartmentId === employee.department_id) return;
+
+    setSavingMembershipId(employee.user_id);
+    setError("");
+    setMessage("");
+
+    try {
+      const response = await fetch(
+        "/api/organisation/memberships/department",
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({
+            membershipId: employee.id,
+            organisationId,
+            departmentId: selectedDepartmentId,
+          }),
+        }
+      );
+
+      const result = await response.json();
+
+      if (!response.ok) {
+        throw new Error(result.error || "Unable to update department.");
+      }
+
+      setMessage(
+        result.message || "Employee department updated successfully."
+      );
+
+      await loadEmployees();
+    } catch (err) {
+      console.error("Department assignment error:", err);
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Unable to update the employee's department."
+      );
+    } finally {
+      setSavingMembershipId(null);
+    }
+  }
+
   async function inviteEmployee(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
 
     if (!organisationId) {
       setError("Please select an organisation before inviting an employee.");
+      return;
+    }
+
+    const cleanFirstName = firstName.trim();
+    const cleanLastName = lastName.trim();
+    const cleanEmail = email.trim().toLowerCase();
+
+    if (!cleanFirstName || !cleanLastName) {
+      setError("Please enter both the employee's first name and last name.");
+      return;
+    }
+
+    if (!cleanEmail) {
+      setError("Please enter the employee's email address.");
       return;
     }
 
@@ -155,7 +343,9 @@ export default function EmployeesPage() {
           "Content-Type": "application/json",
         },
         body: JSON.stringify({
-          email: email.trim(),
+          firstName: cleanFirstName,
+          lastName: cleanLastName,
+          email: cleanEmail,
           organisationId,
           role,
         }),
@@ -167,20 +357,21 @@ export default function EmployeesPage() {
         throw new Error(result.error || "Invitation failed.");
       }
 
-      const invitedEmail = email.trim();
+      const invitedName = `${cleanFirstName} ${cleanLastName}`;
 
       setMessage(result.message || "Invitation sent successfully.");
+      setFirstName("");
+      setLastName("");
       setEmail("");
       setRole("employee");
       setShowInvite(false);
 
-      // Record the successful invitation in the central audit log.
       const { error: auditError } = await supabase.rpc("write_audit_log", {
         p_organisation_id: organisationId,
         p_category: "employee",
         p_action: "employee_invited",
         p_title: "Employee invitation sent",
-        p_description: `An invitation was sent to ${invitedEmail}.`,
+        p_description: `An invitation was sent to ${invitedName} (${cleanEmail}).`,
         p_entity_type: "organisation_member",
         p_entity_id: null,
         p_actor_member_id: actorMemberId,
@@ -189,7 +380,10 @@ export default function EmployeesPage() {
           : "Organisation member",
         p_before_data: null,
         p_after_data: {
-          email: invitedEmail,
+          first_name: cleanFirstName,
+          last_name: cleanLastName,
+          full_name: invitedName,
+          email: cleanEmail,
           role,
           invitation_status: "sent",
         },
@@ -219,11 +413,21 @@ export default function EmployeesPage() {
     }
   }
 
-  const filteredEmployees = employees.filter((employee) =>
-    `${employee.user_id} ${employee.role} ${employee.status}`
-      .toLowerCase()
-      .includes(search.toLowerCase())
-  );
+  const filteredEmployees = employees.filter((employee) => {
+    const searchableText = [
+      employeeName(employee),
+      employeeEmail(employee),
+      employeeDesignation(employee),
+      departmentName(employee.department_id),
+      employee.user_id,
+      employee.role,
+      employee.status,
+    ]
+      .join(" ")
+      .toLowerCase();
+
+    return searchableText.includes(search.toLowerCase().trim());
+  });
 
   const activeCount = employees.filter(
     (employee) => employee.status === "active"
@@ -327,7 +531,7 @@ export default function EmployeesPage() {
             <div>
               <h3 className="text-lg font-semibold">Employee Directory</h3>
               <p className="mt-1 text-sm text-gray-500">
-                Organisation members and their access roles.
+                View employees, their roles and department assignments.
               </p>
             </div>
 
@@ -335,16 +539,18 @@ export default function EmployeesPage() {
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search members..."
+              placeholder="Search by name, email, role or department..."
               className="w-full rounded-xl border border-white/10 bg-[#12121c] px-4 py-3 text-sm outline-none focus:border-purple-500 sm:max-w-xs"
             />
           </div>
 
           <div className="overflow-hidden rounded-2xl border border-white/10 bg-[#11111a]">
-            <div className="grid grid-cols-12 gap-3 border-b border-white/10 px-5 py-4 text-xs font-semibold uppercase tracking-wider text-gray-500">
-              <div className="col-span-5 sm:col-span-4">Member ID</div>
-              <div className="col-span-3">Role</div>
-              <div className="col-span-4 sm:col-span-5">Status</div>
+            <div className="hidden grid-cols-12 gap-3 border-b border-white/10 px-5 py-4 text-xs font-semibold uppercase tracking-wider text-gray-500 lg:grid">
+              <div className="col-span-4">Employee</div>
+              <div className="col-span-2">Role</div>
+              <div className="col-span-2">Department</div>
+              <div className="col-span-2">Status</div>
+              <div className="col-span-2">Joined</div>
             </div>
 
             {loading ? (
@@ -361,40 +567,134 @@ export default function EmployeesPage() {
                 </p>
               </div>
             ) : (
-              filteredEmployees.map((employee) => (
-                <div
-                  key={employee.user_id}
-                  className="grid grid-cols-12 items-center gap-3 border-b border-white/5 px-5 py-5 last:border-0"
-                >
-                  <div className="col-span-5 sm:col-span-4">
-                    <p className="break-all text-sm font-medium">
-                      {employee.user_id.slice(0, 8)}...
-                    </p>
-                    <p className="mt-1 text-xs text-gray-500">
-                      Joined record:{" "}
-                      {new Date(employee.created_at).toLocaleDateString()}
-                    </p>
-                  </div>
+              filteredEmployees.map((employee) => {
+                const profile = profiles[employee.user_id];
+                const selection =
+                  departmentSelections[employee.user_id] ?? "";
+                const changed =
+                  selection !== (employee.department_id || "");
+                const saving =
+                  savingMembershipId === employee.user_id;
 
-                  <div className="col-span-3 text-sm capitalize text-gray-300">
-                    {employee.role.replaceAll("_", " ")}
-                  </div>
+                return (
+                  <div
+                    key={employee.user_id}
+                    className="grid grid-cols-1 gap-4 border-b border-white/5 px-5 py-5 last:border-0 lg:grid-cols-12 lg:items-center lg:gap-3"
+                  >
+                    <div className="flex min-w-0 items-center gap-3 lg:col-span-4">
+                      {profile?.avatar_url ? (
+                        <img
+                          src={profile.avatar_url}
+                          alt={employeeName(employee)}
+                          className="h-10 w-10 shrink-0 rounded-full object-cover"
+                        />
+                      ) : (
+                        <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-purple-600/20 text-sm font-bold text-purple-300">
+                          {employeeName(employee)
+                            .trim()
+                            .charAt(0)
+                            .toUpperCase()}
+                        </div>
+                      )}
 
-                  <div className="col-span-4 sm:col-span-5">
-                    <span
-                      className={`inline-flex rounded-full px-3 py-1 text-xs font-medium ${
-                        employee.status === "active"
-                          ? "bg-green-500/10 text-green-400"
-                          : "bg-yellow-500/10 text-yellow-400"
-                      }`}
-                    >
-                      {employee.status}
-                    </span>
+                      <div className="min-w-0">
+                        <p className="truncate text-sm font-semibold">
+                          {employeeName(employee)}
+                        </p>
+
+                        {employeeEmail(employee) && (
+                          <p className="mt-1 truncate text-xs text-gray-500">
+                            {employeeEmail(employee)}
+                          </p>
+                        )}
+
+                        {employeeDesignation(employee) && (
+                          <p className="mt-1 truncate text-xs text-gray-400">
+                            {employeeDesignation(employee)}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="text-sm capitalize text-gray-300 lg:col-span-2">
+                      <span className="text-xs text-gray-500 lg:hidden">
+                        Role:{" "}
+                      </span>
+                      {employee.role.replaceAll("_", " ")}
+                    </div>
+
+                    <div className="lg:col-span-2">
+                      {canManageDepartments ? (
+                        <div className="space-y-2">
+                          <select
+                            value={selection}
+                            onChange={(e) =>
+                              setDepartmentSelections((current) => ({
+                                ...current,
+                                [employee.user_id]: e.target.value,
+                              }))
+                            }
+                            disabled={saving}
+                            className="w-full rounded-lg border border-white/10 bg-[#0c0c14] px-3 py-2 text-sm outline-none focus:border-purple-500 disabled:opacity-50"
+                          >
+                            <option value="">Unassigned</option>
+                            {departments.map((department) => (
+                              <option
+                                key={department.id}
+                                value={department.id}
+                              >
+                                {department.name}
+                              </option>
+                            ))}
+                          </select>
+
+                          {changed && (
+                            <button
+                              onClick={() => void saveDepartment(employee)}
+                              disabled={saving}
+                              className="rounded-lg bg-purple-600 px-3 py-2 text-xs font-semibold hover:bg-purple-500 disabled:opacity-50"
+                            >
+                              {saving ? "Saving..." : "Save Department"}
+                            </button>
+                          )}
+                        </div>
+                      ) : (
+                        <p className="text-sm text-gray-300">
+                          {departmentName(employee.department_id)}
+                        </p>
+                      )}
+                    </div>
+
+                    <div className="lg:col-span-2">
+                      <span
+                        className={`inline-flex rounded-full px-3 py-1 text-xs font-medium ${
+                          employee.status === "active"
+                            ? "bg-green-500/10 text-green-400"
+                            : employee.status === "invited"
+                              ? "bg-yellow-500/10 text-yellow-400"
+                              : "bg-gray-500/10 text-gray-400"
+                        }`}
+                      >
+                        {employee.status}
+                      </span>
+                    </div>
+
+                    <div className="text-xs text-gray-500 lg:col-span-2">
+                      <span className="lg:hidden">Joined: </span>
+                      {formatJoinedDate(employee.joined_at)}
+                    </div>
                   </div>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
+
+          {canManageDepartments && (
+            <p className="mt-4 text-xs text-gray-500">
+              You can assign an unassigned employee, transfer an employee to
+              another department, or select Unassigned to remove an assignment.
+            </p>
+          )}
         </section>
       </main>
 
@@ -419,6 +719,42 @@ export default function EmployeesPage() {
             </div>
 
             <form onSubmit={inviteEmployee} className="space-y-5">
+              <div className="grid gap-4 sm:grid-cols-2">
+                <div>
+                  <label className="mb-2 block text-sm text-gray-300">
+                    First Name
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    minLength={1}
+                    maxLength={50}
+                    autoComplete="given-name"
+                    value={firstName}
+                    onChange={(e) => setFirstName(e.target.value)}
+                    placeholder="First name"
+                    className="w-full rounded-xl border border-white/10 bg-[#0c0c14] px-4 py-3 text-sm outline-none focus:border-purple-500"
+                  />
+                </div>
+
+                <div>
+                  <label className="mb-2 block text-sm text-gray-300">
+                    Last Name
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    minLength={1}
+                    maxLength={50}
+                    autoComplete="family-name"
+                    value={lastName}
+                    onChange={(e) => setLastName(e.target.value)}
+                    placeholder="Last name"
+                    className="w-full rounded-xl border border-white/10 bg-[#0c0c14] px-4 py-3 text-sm outline-none focus:border-purple-500"
+                  />
+                </div>
+              </div>
+
               <div>
                 <label className="mb-2 block text-sm text-gray-300">
                   Employee Email Address
@@ -426,6 +762,7 @@ export default function EmployeesPage() {
                 <input
                   type="email"
                   required
+                  autoComplete="email"
                   value={email}
                   onChange={(e) => setEmail(e.target.value)}
                   placeholder="employee@company.com"
@@ -446,7 +783,7 @@ export default function EmployeesPage() {
                 </select>
                 <p className="mt-2 text-xs text-gray-500">
                   Official designations and Head of Department appointments
-                  are managed separately by the Platform Super Admin.
+                  remain managed separately by the Platform Super Admin.
                 </p>
               </div>
 

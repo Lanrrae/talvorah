@@ -10,6 +10,8 @@ export default function OnboardingPage() {
   const supabase = createClient();
 
   const [form, setForm] = useState({
+    firstName: "",
+    lastName: "",
     name: "",
     industry: "",
     email: "",
@@ -23,10 +25,7 @@ export default function OnboardingPage() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
 
-  function updateField(
-    field: keyof typeof form,
-    value: string
-  ) {
+  function updateField(field: keyof typeof form, value: string) {
     setForm((previous) => ({
       ...previous,
       [field]: value,
@@ -37,6 +36,11 @@ export default function OnboardingPage() {
     e.preventDefault();
     setError("");
 
+    if (!form.firstName.trim() || !form.lastName.trim()) {
+      setError("Please enter your first name and last name.");
+      return;
+    }
+
     if (!form.name.trim()) {
       setError("Please enter your organisation name.");
       return;
@@ -45,26 +49,46 @@ export default function OnboardingPage() {
     setLoading(true);
 
     try {
-      const { data: { user }, error: authError } =
-        await supabase.auth.getUser();
+      const {
+        data: { user },
+        error: authError,
+      } = await supabase.auth.getUser();
 
       if (authError || !user) {
-        setError("Your session has expired. Please log in again.");
-        setLoading(false);
-        return;
+        throw new Error("Your session has expired. Please log in again.");
+      }
+
+      const fullName = `${form.firstName.trim()} ${form.lastName.trim()}`;
+
+      // Save the first administrator's name to their profile.
+      const { error: profileError } = await supabase
+        .from("profiles")
+        .upsert(
+          {
+            id: user.id,
+            full_name: fullName,
+            phone: form.phone.trim() || null,
+          },
+          { onConflict: "id" }
+        );
+
+      if (profileError) {
+        throw new Error(
+          `Unable to save your profile: ${profileError.message}`
+        );
       }
 
       const { data, error: createError } = await supabase.rpc(
         "create_organisation",
         {
-          org_name: form.name,
+          org_name: form.name.trim(),
           org_industry: form.industry || null,
-          org_email: form.email || null,
-          org_phone: form.phone || null,
-          org_website: form.website || null,
-          org_country: form.country || null,
-          org_address: form.address || null,
-          org_description: form.description || null,
+          org_email: form.email.trim() || null,
+          org_phone: form.phone.trim() || null,
+          org_website: form.website.trim() || null,
+          org_country: form.country.trim() || null,
+          org_address: form.address.trim() || null,
+          org_description: form.description.trim() || null,
         }
       );
 
@@ -98,7 +122,6 @@ export default function OnboardingPage() {
   return (
     <main className="min-h-screen bg-[#09090f] px-5 py-12 text-white">
       <div className="mx-auto max-w-3xl">
-
         <div className="mb-10">
           <p className="mb-3 text-sm font-semibold tracking-widest text-purple-400">
             TALVORAH
@@ -109,7 +132,7 @@ export default function OnboardingPage() {
           </h1>
 
           <p className="mt-3 max-w-xl text-sm leading-6 text-gray-400">
-            Tell us a little about your organisation. You will become
+            Tell us about yourself and your organisation. You will become
             its first administrator and can invite your team afterwards.
           </p>
         </div>
@@ -120,11 +143,46 @@ export default function OnboardingPage() {
         >
           <section>
             <h2 className="mb-5 text-lg font-semibold">
+              Administrator information
+            </h2>
+
+            <div className="grid gap-5 md:grid-cols-2">
+              <div>
+                <label className={labelClass}>First name *</label>
+                <input
+                  required
+                  autoComplete="given-name"
+                  value={form.firstName}
+                  onChange={(e) =>
+                    updateField("firstName", e.target.value)
+                  }
+                  placeholder="Enter your first name"
+                  className={inputClass}
+                />
+              </div>
+
+              <div>
+                <label className={labelClass}>Last name *</label>
+                <input
+                  required
+                  autoComplete="family-name"
+                  value={form.lastName}
+                  onChange={(e) =>
+                    updateField("lastName", e.target.value)
+                  }
+                  placeholder="Enter your last name"
+                  className={inputClass}
+                />
+              </div>
+            </div>
+          </section>
+
+          <section>
+            <h2 className="mb-5 text-lg font-semibold">
               Organisation information
             </h2>
 
             <div className="grid gap-5 md:grid-cols-2">
-
               <div className="md:col-span-2">
                 <label className={labelClass}>
                   Organisation name *
@@ -142,7 +200,9 @@ export default function OnboardingPage() {
                 <label className={labelClass}>Industry</label>
                 <select
                   value={form.industry}
-                  onChange={(e) => updateField("industry", e.target.value)}
+                  onChange={(e) =>
+                    updateField("industry", e.target.value)
+                  }
                   className={inputClass}
                 >
                   <option value="">Select industry</option>
@@ -163,7 +223,9 @@ export default function OnboardingPage() {
                 <label className={labelClass}>Country</label>
                 <input
                   value={form.country}
-                  onChange={(e) => updateField("country", e.target.value)}
+                  onChange={(e) =>
+                    updateField("country", e.target.value)
+                  }
                   placeholder="Country"
                   className={inputClass}
                 />
@@ -174,7 +236,9 @@ export default function OnboardingPage() {
                 <input
                   type="email"
                   value={form.email}
-                  onChange={(e) => updateField("email", e.target.value)}
+                  onChange={(e) =>
+                    updateField("email", e.target.value)
+                  }
                   placeholder="contact@company.com"
                   className={inputClass}
                 />
@@ -183,8 +247,11 @@ export default function OnboardingPage() {
               <div>
                 <label className={labelClass}>Phone number</label>
                 <input
+                  type="tel"
                   value={form.phone}
-                  onChange={(e) => updateField("phone", e.target.value)}
+                  onChange={(e) =>
+                    updateField("phone", e.target.value)
+                  }
                   placeholder="+234..."
                   className={inputClass}
                 />
@@ -195,7 +262,9 @@ export default function OnboardingPage() {
                 <input
                   type="url"
                   value={form.website}
-                  onChange={(e) => updateField("website", e.target.value)}
+                  onChange={(e) =>
+                    updateField("website", e.target.value)
+                  }
                   placeholder="https://www.company.com"
                   className={inputClass}
                 />
@@ -205,7 +274,9 @@ export default function OnboardingPage() {
                 <label className={labelClass}>Office address</label>
                 <input
                   value={form.address}
-                  onChange={(e) => updateField("address", e.target.value)}
+                  onChange={(e) =>
+                    updateField("address", e.target.value)
+                  }
                   placeholder="Enter your organisation's address"
                   className={inputClass}
                 />
@@ -218,12 +289,13 @@ export default function OnboardingPage() {
                 <textarea
                   rows={4}
                   value={form.description}
-                  onChange={(e) => updateField("description", e.target.value)}
+                  onChange={(e) =>
+                    updateField("description", e.target.value)
+                  }
                   placeholder="Briefly describe your organisation..."
                   className={inputClass}
                 />
               </div>
-
             </div>
           </section>
 
@@ -247,7 +319,6 @@ export default function OnboardingPage() {
             </button>
           </div>
         </form>
-
       </div>
     </main>
   );

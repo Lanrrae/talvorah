@@ -7,10 +7,35 @@ type RouteContext = {
   params: Promise<{ meetingId: string }>;
 };
 
+type AccessResult =
+  | {
+      error: string;
+      status: number;
+    }
+  | {
+      meeting: {
+        id: string;
+        organisation_id: string;
+        host_member_id: string;
+        visibility: string;
+        department_id: string | null;
+        room_id: string;
+      };
+      requester: {
+        id: string;
+        role: string;
+        department_id: string | null;
+      };
+      isHost: boolean;
+      isAdmin: boolean;
+      canManage: boolean;
+      canViewParticipants: boolean;
+    };
+
 async function getMeetingAccess(
   meetingId: string,
   supabase: Awaited<ReturnType<typeof createClient>>
-) {
+): Promise<AccessResult> {
   const {
     data: { user },
     error: authError,
@@ -22,17 +47,19 @@ async function getMeetingAccess(
 
   const { data: meeting, error: meetingError } = await supabase
     .from("meetings")
-    .select("id, organisation_id, host_member_id, visibility")
+    .select(
+      "id, organisation_id, host_member_id, visibility, department_id, room_id"
+    )
     .eq("id", meetingId)
     .maybeSingle();
 
   if (meetingError || !meeting) {
-    return { error: "Meeting not found or access denied.", status: 404 };
+    return { error: "Meeting not found.", status: 404 };
   }
 
   const { data: requester, error: requesterError } = await supabase
     .from("organisation_members")
-    .select("id, role")
+    .select("id, role, department_id")
     .eq("organisation_id", meeting.organisation_id)
     .eq("user_id", user.id)
     .eq("status", "active")
@@ -47,22 +74,46 @@ async function getMeetingAccess(
 
   const isHost = requester.id === meeting.host_member_id;
   const isAdmin = requester.role === "organisation_admin";
+  const canManage = isHost || isAdmin;
 
-  if (!isHost && !isAdmin) {
-    const { data: participant } = await supabase
+  let canViewParticipants = canManage;
+
+  if (!canViewParticipants && meeting.visibility === "organisation") {
+    canViewParticipants = true;
+  }
+
+  if (!canViewParticipants && meeting.visibility === "department") {
+    const { data: room } = await supabase
+      .from("meeting_rooms")
+      .select("department_id")
+      .eq("id", meeting.room_id)
+      .eq("organisation_id", meeting.organisation_id)
+      .maybeSingle();
+
+    const departmentId = meeting.department_id || room?.department_id;
+
+    canViewParticipants =
+      !!departmentId && requester.department_id === departmentId;
+  }
+
+  if (!canViewParticipants) {
+    const { data: participant, error: participantError } = await supabase
       .from("meeting_participants")
-      .select("id")
-      .eq("meeting_id", meetingId)
+      .select("id, invitation_status")
+      .eq("meeting_id", meeting.id)
       .eq("organisation_id", meeting.organisation_id)
       .eq("member_id", requester.id)
       .maybeSingle();
 
-    if (!participant) {
+    if (participantError) {
       return {
-        error: "You do not have access to this meeting.",
-        status: 403,
+        error: "Unable to verify your meeting access.",
+        status: 500,
       };
     }
+
+    canViewParticipants =
+      participant?.invitation_status === "accepted";
   }
 
   return {
@@ -70,6 +121,8 @@ async function getMeetingAccess(
     requester,
     isHost,
     isAdmin,
+    canManage,
+    canViewParticipants,
   };
 }
 
@@ -91,6 +144,13 @@ export async function GET(
       );
     }
 
+    if (!access.canViewParticipants) {
+      return NextResponse.json(
+        { error: "Accept your invitation to view meeting participants." },
+        { status: 403 }
+      );
+    }
+
     const { data: participants, error } = await supabase
       .from("meeting_participants")
       .select(
@@ -109,9 +169,10 @@ export async function GET(
       );
     }
 
-    return NextResponse.json({
-      participants: participants ?? [],
-    });
+    return NextResponse.json(
+      { participants: participants ?? [] },
+      { headers: { "Cache-Control": "no-store" } }
+    );
   } catch (error) {
     console.error("Get participants error:", error);
 
@@ -145,7 +206,7 @@ export async function POST(
       );
     }
 
-    const uniqueMemberIds = [...new Set(memberIds)];
+    const uniqueMemberIds = [...new Set(memberIds as string[])];
 
     const cookieStore = await cookies();
     const supabase = createClient(cookieStore);
@@ -159,7 +220,7 @@ export async function POST(
       );
     }
 
-    if (!access.isHost && !access.isAdmin) {
+    if (!access.canManage) {
       return NextResponse.json(
         {
           error:
@@ -173,7 +234,7 @@ export async function POST(
 
     const { data: validMembers, error: membersError } = await supabase
       .from("organisation_members")
-      .select("id")
+      .select("id, department_id")
       .eq("organisation_id", meeting.organisation_id)
       .eq("status", "active")
       .in("id", uniqueMemberIds);
@@ -197,8 +258,62 @@ export async function POST(
       );
     }
 
-    const invitations = uniqueMemberIds
-      .filter((memberId) => memberId !== meeting.host_member_id)
+    if (meeting.visibility === "department") {
+      const { data: room } = await supabase
+        .from("meeting_rooms")
+        .select("department_id")
+        .eq("id", meeting.room_id)
+        .eq("organisation_id", meeting.organisation_id)
+        .maybeSingle();
+
+      const departmentId = meeting.department_id || room?.department_id;
+
+      if (
+        !departmentId ||
+        validMembers.some((member) => member.department_id !== departmentId)
+      ) {
+        return NextResponse.json(
+          {
+            error:
+              "Departmental meetings can only include members of that department.",
+          },
+          { status: 400 }
+        );
+      }
+    }
+
+    const targetIds = uniqueMemberIds.filter(
+      (memberId) => memberId !== meeting.host_member_id
+    );
+
+    if (targetIds.length === 0) {
+      return NextResponse.json(
+        { error: "The meeting host is already registered." },
+        { status: 400 }
+      );
+    }
+
+    const { data: existing, error: existingError } = await supabase
+      .from("meeting_participants")
+      .select("id, member_id, invitation_status")
+      .eq("organisation_id", meeting.organisation_id)
+      .eq("meeting_id", meeting.id)
+      .in("member_id", targetIds);
+
+    if (existingError) {
+      console.error("Existing participant lookup error:", existingError);
+
+      return NextResponse.json(
+        { error: "Unable to check existing invitations." },
+        { status: 500 }
+      );
+    }
+
+    const existingRows = existing ?? [];
+    const existingIds = new Set(existingRows.map((row) => row.member_id));
+
+    const invitations = targetIds
+      .filter((memberId) => !existingIds.has(memberId))
       .map((memberId) => ({
         organisation_id: meeting.organisation_id,
         meeting_id: meeting.id,
@@ -206,39 +321,52 @@ export async function POST(
         participant_role: "attendee",
         invitation_status: "invited",
         invited_by_member_id: requester.id,
-        invited_at: new Date().toISOString(),
       }));
 
-    if (invitations.length === 0) {
-      return NextResponse.json(
-        {
-          error:
-            "The meeting host is already registered as a participant.",
-        },
-        { status: 400 }
-      );
+    if (invitations.length > 0) {
+      const { error: insertError } = await supabase
+        .from("meeting_participants")
+        .insert(invitations);
+
+      if (insertError) {
+        console.error("Participant invitation insert error:", insertError);
+
+        return NextResponse.json(
+          { error: "Unable to save new meeting invitations." },
+          { status: 500 }
+        );
+      }
     }
 
-    const { error: invitationError } = await supabase
-      .from("meeting_participants")
-      .upsert(invitations, {
-        onConflict: "organisation_id,meeting_id,member_id",
-        ignoreDuplicates: true,
-      });
+    const declinedRows = existingRows.filter(
+      (row) => row.invitation_status === "declined"
+    );
 
-    if (invitationError) {
-      console.error("Participant invitation error:", invitationError);
+    for (const row of declinedRows) {
+      const { error: updateError } = await supabase
+        .from("meeting_participants")
+        .update({
+          invitation_status: "invited",
+          invited_by_member_id: requester.id,
+          invited_at: new Date().toISOString(),
+          responded_at: null,
+        })
+        .eq("id", row.id);
 
-      return NextResponse.json(
-        { error: "Unable to save the meeting invitations." },
-        { status: 500 }
-      );
+      if (updateError) {
+        console.error("Re-invitation error:", updateError);
+
+        return NextResponse.json(
+          { error: "Unable to resend one or more invitations." },
+          { status: 500 }
+        );
+      }
     }
 
     return NextResponse.json(
       {
         success: true,
-        invitedCount: invitations.length,
+        invitedCount: invitations.length + declinedRows.length,
         message: "Meeting invitations have been saved.",
       },
       { status: 201 }
@@ -247,10 +375,7 @@ export async function POST(
     console.error("Participant invitation error:", error);
 
     return NextResponse.json(
-      {
-        error:
-          "An unexpected error occurred while inviting participants.",
-      },
+      { error: "An unexpected error occurred while inviting participants." },
       { status: 500 }
     );
   }

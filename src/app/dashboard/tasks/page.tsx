@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { createClient } from "@/utils/supabase/client";
+import TaskExtras from "./TaskExtras";
 
 type TaskStatus =
   | "todo"
@@ -26,6 +27,16 @@ type Task = {
   due_date: string | null;
   visibility: "public" | "private";
   created_at?: string;
+};
+
+type TaskAssignee = {
+  id: string;
+  task_id: string;
+  organisation_id: string;
+  member_id: string;
+  status: TaskStatus;
+  created_at?: string;
+  updated_at?: string;
 };
 
 type Department = {
@@ -72,6 +83,7 @@ export default function TasksPage() {
 
   const [organisationId, setOrganisationId] = useState("");
   const [tasks, setTasks] = useState<Task[]>([]);
+  const [taskAssignees, setTaskAssignees] = useState<TaskAssignee[]>([]);
   const [departments, setDepartments] = useState<Department[]>([]);
   const [members, setMembers] = useState<Member[]>([]);
   const [profiles, setProfiles] = useState<Record<string, Profile>>({});
@@ -94,11 +106,16 @@ export default function TasksPage() {
 
   const [showCreate, setShowCreate] = useState(false);
   const [selectedTask, setSelectedTask] = useState<Task | null>(null);
+  const [showExistingAssigneePicker, setShowExistingAssigneePicker] =
+    useState(false);
+  const [existingAssigneeSearch, setExistingAssigneeSearch] = useState("");
 
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
   const [departmentId, setDepartmentId] = useState("");
-  const [assignedTo, setAssignedTo] = useState("");
+  const [assignedMemberIds, setAssignedMemberIds] = useState<string[]>([]);
+  const [assigneeSearch, setAssigneeSearch] = useState("");
+  const [showAssigneePicker, setShowAssigneePicker] = useState(false);
   const [priority, setPriority] = useState<TaskPriority>("medium");
   const [dueDate, setDueDate] = useState("");
   const [visibility, setVisibility] =
@@ -122,18 +139,27 @@ export default function TasksPage() {
     (id: string) =>
       isPlatformSuperAdmin ||
       (!!myMemberId && (isOrganisationAdmin || isDepartmentHead(id))),
-    [isPlatformSuperAdmin, myMemberId, isOrganisationAdmin, isDepartmentHead]
+    [
+      isPlatformSuperAdmin,
+      myMemberId,
+      isOrganisationAdmin,
+      isDepartmentHead,
+    ]
   );
 
   const canCreate =
     isPlatformSuperAdmin ||
-    (!!myMemberId && (isOrganisationAdmin || isDepartmentHead(myDepartmentId)));
+    (!!myMemberId &&
+      (isOrganisationAdmin || isDepartmentHead(myDepartmentId)));
 
-  const departmentName = (id: string | null) =>
-    departments.find((department) => department.id === id)?.name ||
-    "Unassigned";
+  function departmentName(id: string | null) {
+    return (
+      departments.find((department) => department.id === id)?.name ||
+      "Unassigned"
+    );
+  }
 
-  const memberName = (memberId: string | null) => {
+  function memberName(memberId: string | null) {
     if (!memberId) return "Unassigned";
 
     const member = members.find((item) => item.id === memberId);
@@ -146,9 +172,9 @@ export default function TasksPage() {
       profile?.job_title ||
       `Employee ${member.id.slice(0, 6)}`
     );
-  };
+  }
 
-  const memberDesignation = (memberId: string | null) => {
+  function memberDesignation(memberId: string | null) {
     if (!memberId) return "";
 
     const member = members.find((item) => item.id === memberId);
@@ -157,7 +183,52 @@ export default function TasksPage() {
     const profile = profiles[member.user_id];
 
     return profile?.job_title || member.role.replaceAll("_", " ");
-  };
+  }
+
+  function assigneesForTask(taskId: string) {
+    return taskAssignees.filter(
+      (assignee) => assignee.task_id === taskId
+    );
+  }
+
+  function assigneeNames(task: Task) {
+    const assignments = assigneesForTask(task.id);
+
+    if (assignments.length > 0) {
+      return assignments
+        .map((assignment) => memberName(assignment.member_id))
+        .join(", ");
+    }
+
+    return memberName(task.assigned_to_member_id);
+  }
+
+  function overallTaskStatus(task: Task): TaskStatus {
+    const assignments = assigneesForTask(task.id);
+
+    // Preserve the original status for legacy tasks without assignments.
+    if (assignments.length === 0) return task.status;
+
+    const statuses = assignments.map((assignment) => assignment.status);
+
+    if (statuses.every((status) => status === "completed")) {
+      return "completed";
+    }
+
+    if (statuses.every((status) => status === "cancelled")) {
+      return "cancelled";
+    }
+
+    if (statuses.some((status) => status === "in_progress")) {
+      return "in_progress";
+    }
+
+    if (statuses.some((status) => status === "review")) {
+      return "review";
+    }
+
+    return "todo";
+  }
 
   const loadData = useCallback(async () => {
     const activeOrganisation =
@@ -170,6 +241,7 @@ export default function TasksPage() {
     if (!activeOrganisation) {
       setOrganisationId("");
       setTasks([]);
+      setTaskAssignees([]);
       setDepartments([]);
       setMembers([]);
       setProfiles({});
@@ -217,6 +289,7 @@ export default function TasksPage() {
         setMyDepartmentId("");
         setMyRole("");
         setTasks([]);
+        setTaskAssignees([]);
         setDepartments([]);
         setMembers([]);
         setProfiles({});
@@ -226,12 +299,15 @@ export default function TasksPage() {
 
       setMyMemberId(membershipData?.id || "");
       setMyDepartmentId(membershipData?.department_id || "");
-      setMyRole(membershipData?.role || (platformAdmin ? "super_admin" : ""));
+      setMyRole(
+        membershipData?.role || (platformAdmin ? "super_admin" : "")
+      );
 
       const [
         { data: taskData, error: taskError },
         { data: departmentData, error: departmentError },
         { data: memberData, error: memberError },
+        { data: assigneeData, error: assigneeError },
       ] = await Promise.all([
         supabase
           .from("tasks")
@@ -250,14 +326,24 @@ export default function TasksPage() {
           .select("id, user_id, department_id, role, status")
           .eq("organisation_id", activeOrganisation)
           .eq("status", "active"),
+
+        supabase
+          .from("task_assignees")
+          .select(
+            "id, task_id, organisation_id, member_id, status, created_at, updated_at"
+          )
+          .eq("organisation_id", activeOrganisation),
       ]);
 
       if (taskError) throw taskError;
       if (departmentError) throw departmentError;
       if (memberError) throw memberError;
+      if (assigneeError) throw assigneeError;
 
       const loadedMembers = (memberData || []) as Member[];
-      const userIds = [...new Set(loadedMembers.map((m) => m.user_id))];
+      const userIds = [
+        ...new Set(loadedMembers.map((member) => member.user_id)),
+      ];
 
       let profileMap: Record<string, Profile> = {};
 
@@ -278,6 +364,7 @@ export default function TasksPage() {
       }
 
       setTasks((taskData || []) as Task[]);
+      setTaskAssignees((assigneeData || []) as TaskAssignee[]);
       setDepartments((departmentData || []) as Department[]);
       setMembers(loadedMembers);
       setProfiles(profileMap);
@@ -298,6 +385,7 @@ export default function TasksPage() {
 
     const handleOrganisationChanged = () => {
       setTasks([]);
+      setTaskAssignees([]);
       setDepartments([]);
       setMembers([]);
       setProfiles({});
@@ -367,18 +455,143 @@ export default function TasksPage() {
     return true;
   }
 
+  async function notifyTaskAssignees(taskId: string, memberIds: string[]) {
+    if (!memberIds.length) return { sent: 0, failed: 0 };
+
+    try {
+      const response = await fetch("/api/tasks/notify", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        credentials: "same-origin",
+        body: JSON.stringify({ taskId, memberIds }),
+      });
+
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        console.error("Task email notification failed:", result);
+        return { sent: 0, failed: memberIds.length };
+      }
+
+      return {
+        sent: Number(result.sent ?? result.sentCount ?? 0),
+        failed: Number(result.failed ?? result.failedCount ?? 0),
+      };
+    } catch (notificationError) {
+      console.error(
+        "Task email notification request failed:",
+        notificationError
+      );
+      return { sent: 0, failed: memberIds.length };
+    }
+  }
+
+  async function addEmployeesToExistingTask(task: Task, memberIds: string[]) {
+    const uniqueIds = [...new Set(memberIds)].filter(
+      (id) =>
+        !assigneesForTask(task.id).some((item) => item.member_id === id)
+    );
+
+    if (!uniqueIds.length) {
+      setNotice("Those employees are already assigned to this task.");
+      return;
+    }
+
+    if (!canCreateInDepartment(task.department_id || "")) {
+      setError("You are not authorised to add employees to this task.");
+      return;
+    }
+
+    const validMembers = members.filter(
+      (member) =>
+        uniqueIds.includes(member.id) &&
+        member.department_id === task.department_id
+    );
+
+    if (validMembers.length !== uniqueIds.length) {
+      setError(
+        "Only active employees in this task's department can be assigned."
+      );
+      return;
+    }
+
+    setSaving(true);
+    setError("");
+    setNotice("");
+
+    try {
+      const { data, error: insertError } = await supabase
+        .from("task_assignees")
+        .insert(
+          uniqueIds.map((memberId) => ({
+            task_id: task.id,
+            organisation_id: organisationId,
+            member_id: memberId,
+            status: "todo",
+          }))
+        )
+        .select(
+          "id, task_id, organisation_id, member_id, status, created_at, updated_at"
+        );
+
+      if (insertError) throw insertError;
+
+      const inserted = (data || []) as TaskAssignee[];
+      setTaskAssignees((current) => [...current, ...inserted]);
+
+      const auditSaved = await writeTaskAudit({
+        action: "task_assignees_added",
+        title: "Employees added to task",
+        description: `${validMembers.map((member) => memberName(member.id)).join(", ")} added to "${task.title}".`,
+        task,
+        afterData: {
+          added_member_ids: inserted.map((item) => item.member_id),
+        },
+      });
+
+      const emailResult = await notifyTaskAssignees(
+        task.id,
+        inserted.map((item) => item.member_id)
+      );
+
+      setShowExistingAssigneePicker(false);
+      setExistingAssigneeSearch("");
+      setNotice(
+        `${inserted.length} employee(s) added. ${emailResult.sent} notification email(s) sent${
+          emailResult.failed ? `; ${emailResult.failed} failed` : ""
+        }.${auditSaved ? "" : " Audit logging needs attention."}`
+      );
+    } catch (err) {
+      console.error("Adding task assignees failed:", err);
+      setError(
+        err instanceof Error
+          ? err.message
+          : "Unable to add employees to this task."
+      );
+    } finally {
+      setSaving(false);
+    }
+  }
+
   async function createTask(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setError("");
     setNotice("");
 
-    if (!title.trim() || !departmentId || !assignedTo) {
-      setError("Complete the task title, department and assignee.");
+    if (
+      !title.trim() ||
+      !departmentId ||
+      assignedMemberIds.length === 0
+    ) {
+      setError(
+        "Complete the task title, department and select at least one employee."
+      );
       return;
     }
 
     if (!isPlatformSuperAdmin && !myMemberId) {
-      setError("An active organisation membership is required to create tasks.");
+      setError(
+        "An active organisation membership is required to create tasks."
+      );
       return;
     }
 
@@ -389,15 +602,19 @@ export default function TasksPage() {
       return;
     }
 
-    const selectedMember = members.find(
-      (member) => member.id === assignedTo
+    const selectedMembers = members.filter((member) =>
+      assignedMemberIds.includes(member.id)
     );
 
     if (
-      !selectedMember ||
-      selectedMember.department_id !== departmentId
+      selectedMembers.length !== assignedMemberIds.length ||
+      selectedMembers.some(
+        (member) => member.department_id !== departmentId
+      )
     ) {
-      setError("The selected employee must belong to the task department.");
+      setError(
+        "Every selected employee must belong to the task department."
+      );
       return;
     }
 
@@ -411,7 +628,8 @@ export default function TasksPage() {
           department_id: departmentId,
           title: title.trim(),
           description: description.trim() || null,
-          assigned_to_member_id: assignedTo,
+          // Keep the first assignee in the legacy column for compatibility.
+          assigned_to_member_id: assignedMemberIds[0],
           created_by_member_id: myMemberId || null,
           priority,
           status: "todo",
@@ -424,18 +642,62 @@ export default function TasksPage() {
       if (insertError) throw insertError;
 
       const createdTask = data as Task;
+
+      const { data: insertedAssignees, error: assigneeInsertError } =
+        await supabase
+          .from("task_assignees")
+          .insert(
+            assignedMemberIds.map((memberId) => ({
+              task_id: createdTask.id,
+              organisation_id: organisationId,
+              member_id: memberId,
+              status: "todo",
+            }))
+          )
+          .select(
+            "id, task_id, organisation_id, member_id, status, created_at, updated_at"
+          );
+
+      if (assigneeInsertError) {
+        // Best-effort cleanup if assignment creation fails.
+        const { error: cleanupError } = await supabase
+          .from("tasks")
+          .delete()
+          .eq("id", createdTask.id)
+          .eq("organisation_id", organisationId);
+
+        if (cleanupError) {
+          console.error(
+            "Task cleanup after assignment failure:",
+            cleanupError
+          );
+        }
+
+        throw assigneeInsertError;
+      }
+
       setTasks((current) => [createdTask, ...current]);
+
+      setTaskAssignees((current) => [
+        ...current,
+        ...((insertedAssignees || []) as TaskAssignee[]),
+      ]);
+
+      const assigneeNames = selectedMembers
+        .map((member) => memberName(member.id))
+        .join(", ");
 
       const auditSaved = await writeTaskAudit({
         action: "task_created",
         title: "Task created",
-        description: `The task "${createdTask.title}" was assigned to ${memberName(assignedTo)}.`,
+        description: `The task "${createdTask.title}" was assigned to ${assigneeNames}.`,
         task: createdTask,
         afterData: {
           title: createdTask.title,
           description: createdTask.description,
           department_id: createdTask.department_id,
           assigned_to_member_id: createdTask.assigned_to_member_id,
+          assigned_member_ids: assignedMemberIds,
           priority: createdTask.priority,
           status: createdTask.status,
           due_date: createdTask.due_date,
@@ -443,18 +705,27 @@ export default function TasksPage() {
         },
       });
 
+      const emailResult = await notifyTaskAssignees(
+        createdTask.id,
+        (insertedAssignees || []).map(
+          (item: TaskAssignee) => item.member_id
+        )
+      );
+
       setShowCreate(false);
       setTitle("");
       setDescription("");
-      setAssignedTo("");
+      setAssignedMemberIds([]);
+      setAssigneeSearch("");
+      setShowAssigneePicker(false);
       setPriority("medium");
       setDueDate("");
       setVisibility("public");
 
       setNotice(
-        auditSaved
-          ? "Task created successfully."
-          : "Task created, but its audit record could not be saved."
+        `Task created successfully. ${emailResult.sent} notification email(s) sent${
+          emailResult.failed ? `; ${emailResult.failed} failed` : ""
+        }.${auditSaved ? "" : " Audit record could not be saved."}`
       );
     } catch (err) {
       console.error("Task creation error:", err);
@@ -469,27 +740,38 @@ export default function TasksPage() {
     }
   }
 
-  function canUpdateTask(task: Task) {
-    return (
-      isPlatformSuperAdmin ||
-      (!!myMemberId && task.assigned_to_member_id === myMemberId)
+  async function updateStatus(
+    task: Task,
+    memberId: string,
+    newStatus: string
+  ) {
+    const assignment = assigneesForTask(task.id).find(
+      (item) => item.member_id === memberId
     );
-  }
 
-  async function updateStatus(task: Task, newStatus: string) {
-    if (task.status === newStatus || saving) return;
+    if (!assignment || assignment.status === newStatus || saving) return;
 
-    if (!canUpdateTask(task)) {
-      setError("Only the assigned employee can update this task.");
+    if (!STATUSES.some((item) => item.value === newStatus)) {
+      setError("Invalid task status.");
+      return;
+    }
+
+    const isSupervisor =
+      isPlatformSuperAdmin ||
+      isOrganisationAdmin ||
+      isDepartmentHead(task.department_id || "");
+
+    if (!isSupervisor && memberId !== myMemberId) {
+      setError("You can only update your own assigned progress.");
       return;
     }
 
     if (
-      !isPlatformSuperAdmin &&
+      !isSupervisor &&
       !["todo", "in_progress", "review"].includes(newStatus)
     ) {
       setError(
-        "Task completion and cancellation require authorised supervisory action."
+        "Only an authorised supervisor can mark work completed or cancelled."
       );
       return;
     }
@@ -498,54 +780,54 @@ export default function TasksPage() {
     setNotice("");
     setSaving(true);
 
-    const previousStatus = task.status;
-
     try {
       const { data, error: updateError } = await supabase
-        .from("tasks")
+        .from("task_assignees")
         .update({ status: newStatus })
-        .eq("id", task.id)
-        .eq("organisation_id", organisationId)
-        .select("*")
-        .maybeSingle();
+        .eq("id", assignment.id)
+        .eq("task_id", task.id)
+        .select(
+          "id, task_id, organisation_id, member_id, status, created_at, updated_at"
+        )
+        .single();
 
       if (updateError) throw updateError;
 
-      if (!data) {
-        throw new Error(
-          "The task was not updated. You may no longer have permission to change it."
-        );
-      }
+      const updatedAssignment = data as TaskAssignee;
 
-      const updatedTask = data as Task;
-
-      const auditSaved = await writeTaskAudit({
-        action: "task_status_changed",
-        title: "Task status changed",
-        description: `The status of "${task.title}" changed from ${previousStatus} to ${newStatus}.`,
-        task: updatedTask,
-        beforeData: { status: previousStatus },
-        afterData: { status: newStatus },
-      });
-
-      setTasks((current) =>
-        current.map((item) =>
-          item.id === task.id ? updatedTask : item
-        )
+      const updatedAssignments = taskAssignees.map((item) =>
+        item.id === updatedAssignment.id ? updatedAssignment : item
       );
 
-      setSelectedTask(updatedTask);
+      setTaskAssignees(updatedAssignments);
+
+      const auditSaved = await writeTaskAudit({
+        action: "task_assignee_status_changed",
+        title: "Individual task progress updated",
+        description: `${memberName(memberId)} changed progress on "${task.title}" from ${assignment.status} to ${newStatus}.`,
+        task,
+        beforeData: {
+          member_id: memberId,
+          status: assignment.status,
+        },
+        afterData: {
+          member_id: memberId,
+          status: newStatus,
+        },
+      });
 
       setNotice(
         auditSaved
-          ? "Task status updated."
-          : "Task status updated, but its audit record could not be saved."
+          ? `${memberName(memberId)}'s progress was updated.`
+          : "Progress updated, but its audit record could not be saved."
       );
     } catch (err) {
-      console.error("Task status update error:", err);
+      console.error("Individual task progress update error:", err);
 
       setError(
-        err instanceof Error ? err.message : "Unable to update task."
+        err instanceof Error
+          ? err.message
+          : "Unable to update progress."
       );
     } finally {
       setSaving(false);
@@ -585,39 +867,52 @@ export default function TasksPage() {
 
   const today = new Date().toISOString().slice(0, 10);
 
-  const overdue = tasks.filter(
-    (task) =>
+  const taskStatuses = tasks.map((task) => ({
+    task,
+    status: overallTaskStatus(task),
+  }));
+
+  const overdue = taskStatuses.filter(
+    ({ task, status }) =>
       task.due_date &&
       task.due_date < today &&
-      !["completed", "cancelled"].includes(task.status)
+      !["completed", "cancelled"].includes(status)
   ).length;
 
-  const dueToday = tasks.filter(
-    (task) =>
+  const dueToday = taskStatuses.filter(
+    ({ task, status }) =>
       task.due_date === today &&
-      !["completed", "cancelled"].includes(task.status)
+      !["completed", "cancelled"].includes(status)
   ).length;
 
   const totalTasks = tasks.length;
-  const pending = tasks.filter((task) => task.status === "todo").length;
-  const inProgress = tasks.filter(
-    (task) => task.status === "in_progress"
+
+  const pending = taskStatuses.filter(
+    ({ status }) => status === "todo"
   ).length;
-  const completed = tasks.filter(
-    (task) => task.status === "completed"
+
+  const inProgress = taskStatuses.filter(
+    ({ status }) => status === "in_progress"
+  ).length;
+
+  const completed = taskStatuses.filter(
+    ({ status }) => status === "completed"
   ).length;
 
   const filteredTasks = tasks.filter((task) => {
     const query = search.toLowerCase();
+    const taskStatus = overallTaskStatus(task);
 
     const matchesSearch =
       task.title.toLowerCase().includes(query) ||
       (task.description || "").toLowerCase().includes(query) ||
       departmentName(task.department_id).toLowerCase().includes(query) ||
-      memberName(task.assigned_to_member_id).toLowerCase().includes(query);
+      assigneesForTask(task.id).some((assignment) =>
+        memberName(assignment.member_id).toLowerCase().includes(query)
+      );
 
     const matchesStatus =
-      filter === "all" || task.status === filter;
+      filter === "all" || taskStatus === filter;
 
     const matchesPriority =
       priorityFilter === "all" || task.priority === priorityFilter;
@@ -644,7 +939,9 @@ export default function TasksPage() {
     setError("");
     setNotice("");
     setDepartmentId(myDepartmentId || "");
-    setAssignedTo("");
+    setAssignedMemberIds([]);
+    setAssigneeSearch("");
+    setShowAssigneePicker(false);
     setShowCreate(true);
   }
 
@@ -667,6 +964,7 @@ export default function TasksPage() {
           <span className="text-sm text-[var(--ws-muted)]">{label}</span>
           <span className="text-xl text-[var(--ws-muted)]">{icon}</span>
         </div>
+
         <p
           className={`mt-4 text-3xl font-bold ${
             danger ? "text-red-600" : "text-[var(--ws-text)]"
@@ -674,6 +972,7 @@ export default function TasksPage() {
         >
           {loading ? "—" : value}
         </p>
+
         <p className="mt-2 text-xs text-[var(--ws-muted)]">
           {description}
         </p>
@@ -682,6 +981,9 @@ export default function TasksPage() {
   }
 
   function TaskCard({ task }: { task: Task }) {
+    const taskStatus = overallTaskStatus(task);
+    const assignments = assigneesForTask(task.id);
+
     return (
       <button
         type="button"
@@ -692,6 +994,7 @@ export default function TasksPage() {
           <p className="font-semibold text-[var(--ws-text)]">
             {task.title}
           </p>
+
           <span
             className={`shrink-0 text-xs font-semibold ${priorityStyle(task.priority)}`}
           >
@@ -705,16 +1008,21 @@ export default function TasksPage() {
 
         <div className="mt-4 flex items-center justify-between gap-2">
           <span className="max-w-[65%] truncate text-xs text-[var(--ws-muted)]">
-            {memberName(task.assigned_to_member_id)}
+            {assignments.length > 0
+              ? `${assignments.length} employee(s) assigned`
+              : memberName(task.assigned_to_member_id)}
           </span>
+
           <span className="text-xs text-[var(--ws-muted)]">
             {formatDate(task.due_date)}
           </span>
         </div>
 
         <div className="mt-3">
-          <span className={`rounded-full px-3 py-1 text-xs font-semibold ${statusStyle(task.status)}`}>
-            {statusLabel(task.status)}
+          <span
+            className={`rounded-full px-3 py-1 text-xs font-semibold ${statusStyle(taskStatus)}`}
+          >
+            {statusLabel(taskStatus)}
           </span>
         </div>
       </button>
@@ -723,7 +1031,6 @@ export default function TasksPage() {
 
   return (
     <div className="space-y-7 text-[var(--ws-text)]">
-
       {/* PAGE HEADER */}
 
       <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-center">
@@ -731,9 +1038,11 @@ export default function TasksPage() {
           <p className="text-sm text-[var(--ws-muted)]">
             Management / Tasks
           </p>
+
           <h1 className="mt-2 text-3xl font-bold tracking-tight">
             Task Management
           </h1>
+
           <p className="mt-2 text-sm text-[var(--ws-muted)]">
             Assign work, monitor responsibilities and track organisational progress.
           </p>
@@ -788,6 +1097,7 @@ export default function TasksPage() {
               <p className="font-semibold">Attention required</p>
               <p className="mt-1">{error}</p>
             </div>
+
             <button
               type="button"
               onClick={() => setError("")}
@@ -811,6 +1121,7 @@ export default function TasksPage() {
       <div>
         <div className="mb-4 flex items-center justify-between">
           <h2 className="font-semibold">Task Overview</h2>
+
           <span className="text-xs text-[var(--ws-muted)]">
             Based on accessible tasks
           </span>
@@ -829,18 +1140,21 @@ export default function TasksPage() {
             description="Awaiting commencement"
             icon="○"
           />
+
           <StatCard
             label="In Progress"
             value={inProgress}
             description="Currently being executed"
             icon="◷"
           />
+
           <StatCard
             label="Completed"
             value={completed}
-            description="Approved or completed tasks"
+            description="All assigned employees have completed their work"
             icon="✓"
           />
+
           <StatCard
             label="Overdue"
             value={overdue}
@@ -848,6 +1162,7 @@ export default function TasksPage() {
             icon="!"
             danger
           />
+
           <StatCard
             label="Due Today"
             value={dueToday}
@@ -860,11 +1175,11 @@ export default function TasksPage() {
       {/* TASK WORKSPACE */}
 
       <section className="overflow-hidden rounded-2xl border border-[var(--ws-border)] bg-[var(--ws-surface)] shadow-sm">
-
         <div className="border-b border-[var(--ws-border)] p-5 md:p-6">
           <div className="flex flex-col justify-between gap-4 xl:flex-row xl:items-center">
             <div>
               <h2 className="text-xl font-bold">Tasks Workspace</h2>
+
               <p className="mt-1 text-sm text-[var(--ws-muted)]">
                 Search, filter and monitor organisational assignments.
               </p>
@@ -911,6 +1226,7 @@ export default function TasksPage() {
               className={inputClass}
             >
               <option value="all">All statuses</option>
+
               {STATUSES.map((item) => (
                 <option key={item.value} value={item.value}>
                   {item.label}
@@ -924,6 +1240,7 @@ export default function TasksPage() {
               className={inputClass}
             >
               <option value="all">All priorities</option>
+
               {PRIORITIES.map((item) => (
                 <option key={item.value} value={item.value}>
                   {item.label}
@@ -937,6 +1254,7 @@ export default function TasksPage() {
               className={inputClass}
             >
               <option value="all">All departments</option>
+
               {departments.map((department) => (
                 <option key={department.id} value={department.id}>
                   {department.name}
@@ -949,10 +1267,10 @@ export default function TasksPage() {
         {/* TASK CONTENT */}
 
         <div className="p-5 md:p-6">
-
           {loading ? (
             <div className="py-20 text-center">
               <div className="mx-auto h-8 w-8 animate-spin rounded-full border-4 border-[var(--ws-border)] border-t-[var(--ws-accent)]" />
+
               <p className="mt-4 text-sm text-[var(--ws-muted)]">
                 Loading tasks...
               </p>
@@ -960,12 +1278,15 @@ export default function TasksPage() {
           ) : error && tasks.length === 0 ? (
             <div className="py-16 text-center">
               <p className="text-4xl">🔒</p>
+
               <h3 className="mt-4 font-semibold">
                 Organisation access required
               </h3>
+
               <p className="mx-auto mt-2 max-w-lg text-sm text-[var(--ws-muted)]">
                 Check the selected organisation and database permissions, then try again.
               </p>
+
               <button
                 type="button"
                 onClick={loadData}
@@ -977,7 +1298,9 @@ export default function TasksPage() {
           ) : filteredTasks.length === 0 ? (
             <div className="py-16 text-center">
               <div className="text-4xl">📋</div>
+
               <h3 className="mt-4 font-semibold">No tasks found</h3>
+
               <p className="mt-2 text-sm text-[var(--ws-muted)]">
                 No tasks match your current filters.
               </p>
@@ -993,7 +1316,6 @@ export default function TasksPage() {
               )}
             </div>
           ) : view === "list" ? (
-
             <div className="overflow-x-auto">
               <table className="w-full min-w-[850px] text-left text-sm">
                 <thead>
@@ -1009,57 +1331,68 @@ export default function TasksPage() {
                 </thead>
 
                 <tbody>
-                  {filteredTasks.map((task) => (
-                    <tr
-                      key={task.id}
-                      className="cursor-pointer border-b border-[var(--ws-border)] last:border-0 hover:bg-black/[0.025]"
-                      onClick={() => setSelectedTask(task)}
-                    >
-                      <td className="py-5 pr-4">
-                        <p className="font-semibold">{task.title}</p>
-                        <p className="mt-1 max-w-xs truncate text-xs text-[var(--ws-muted)]">
-                          {task.description || "No description provided"}
-                        </p>
-                      </td>
+                  {filteredTasks.map((task) => {
+                    const assignments = assigneesForTask(task.id);
+                    const taskStatus = overallTaskStatus(task);
 
-                      <td className="py-5 pr-4 text-[var(--ws-muted)]">
-                        {departmentName(task.department_id)}
-                      </td>
+                    return (
+                      <tr
+                        key={task.id}
+                        className="cursor-pointer border-b border-[var(--ws-border)] last:border-0 hover:bg-black/[0.025]"
+                        onClick={() => setSelectedTask(task)}
+                      >
+                        <td className="py-5 pr-4">
+                          <p className="font-semibold">{task.title}</p>
 
-                      <td className="py-5 pr-4">
-                        <p className="font-medium">
-                          {memberName(task.assigned_to_member_id)}
-                        </p>
-                        <p className="mt-1 text-xs capitalize text-[var(--ws-muted)]">
-                          {memberDesignation(task.assigned_to_member_id)}
-                        </p>
-                      </td>
+                          <p className="mt-1 max-w-xs truncate text-xs text-[var(--ws-muted)]">
+                            {task.description || "No description provided"}
+                          </p>
+                        </td>
 
-                      <td className={`py-5 pr-4 font-semibold ${priorityStyle(task.priority)}`}>
-                        {priorityLabel(task.priority)}
-                      </td>
+                        <td className="py-5 pr-4 text-[var(--ws-muted)]">
+                          {departmentName(task.department_id)}
+                        </td>
 
-                      <td className="py-5 pr-4 text-[var(--ws-muted)]">
-                        {formatDate(task.due_date)}
-                      </td>
+                        <td className="py-5 pr-4">
+                          <p className="max-w-xs truncate font-medium">
+                            {assigneeNames(task)}
+                          </p>
 
-                      <td className="py-5 pr-4">
-                        <span className={`whitespace-nowrap rounded-full px-3 py-1.5 text-xs font-semibold ${statusStyle(task.status)}`}>
-                          {statusLabel(task.status)}
-                        </span>
-                      </td>
+                          <p className="mt-1 text-xs text-[var(--ws-muted)]">
+                            {assignments.length ||
+                              (task.assigned_to_member_id ? 1 : 0)}{" "}
+                            assigned
+                          </p>
+                        </td>
 
-                      <td className="py-5 text-xs capitalize text-[var(--ws-muted)]">
-                        {task.visibility || "public"}
-                      </td>
-                    </tr>
-                  ))}
+                        <td
+                          className={`py-5 pr-4 font-semibold ${priorityStyle(task.priority)}`}
+                        >
+                          {priorityLabel(task.priority)}
+                        </td>
+
+                        <td className="py-5 pr-4 text-[var(--ws-muted)]">
+                          {formatDate(task.due_date)}
+                        </td>
+
+                        <td className="py-5 pr-4">
+                          <span
+                            className={`whitespace-nowrap rounded-full px-3 py-1.5 text-xs font-semibold ${statusStyle(taskStatus)}`}
+                          >
+                            {statusLabel(taskStatus)}
+                          </span>
+                        </td>
+
+                        <td className="py-5 text-xs capitalize text-[var(--ws-muted)]">
+                          {task.visibility || "public"}
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
-
           ) : (
-
             <div className="grid gap-5 lg:grid-cols-3">
               {[
                 { status: "todo", title: "To Do" },
@@ -1069,7 +1402,7 @@ export default function TasksPage() {
                 { status: "cancelled", title: "Cancelled" },
               ].map((column) => {
                 const columnTasks = filteredTasks.filter(
-                  (task) => task.status === column.status
+                  (task) => overallTaskStatus(task) === column.status
                 );
 
                 return (
@@ -1078,9 +1411,8 @@ export default function TasksPage() {
                     className="min-w-0 rounded-xl bg-[var(--ws-bg,#f5f7fa)] p-3"
                   >
                     <div className="mb-4 flex items-center justify-between">
-                      <h3 className="text-sm font-bold">
-                        {column.title}
-                      </h3>
+                      <h3 className="text-sm font-bold">{column.title}</h3>
+
                       <span className="rounded-full bg-[var(--ws-surface)] px-2.5 py-1 text-xs">
                         {columnTasks.length}
                       </span>
@@ -1110,12 +1442,12 @@ export default function TasksPage() {
       {showCreate && (
         <div className="fixed inset-0 z-[70] flex items-center justify-center overflow-y-auto bg-black/60 p-4">
           <div className="my-8 w-full max-w-2xl rounded-2xl border border-[var(--ws-border)] bg-[var(--ws-surface)] p-6 shadow-2xl md:p-8">
-
             <div className="mb-6 flex items-start justify-between">
               <div>
                 <h2 className="text-xl font-bold">Create New Task</h2>
+
                 <p className="mt-1 text-sm text-[var(--ws-muted)]">
-                  Assign a responsibility to an employee.
+                  Assign a responsibility to one or more employees.
                 </p>
               </div>
 
@@ -1129,11 +1461,11 @@ export default function TasksPage() {
             </div>
 
             <form onSubmit={createTask} className="space-y-5">
-
               <div>
                 <label className="mb-2 block text-sm font-semibold">
                   Task Title
                 </label>
+
                 <input
                   required
                   value={title}
@@ -1147,6 +1479,7 @@ export default function TasksPage() {
                 <label className="mb-2 block text-sm font-semibold">
                   Description and Instructions
                 </label>
+
                 <textarea
                   rows={4}
                   value={description}
@@ -1157,21 +1490,24 @@ export default function TasksPage() {
               </div>
 
               <div className="grid gap-5 sm:grid-cols-2">
-
                 <div>
                   <label className="mb-2 block text-sm font-semibold">
                     Department
                   </label>
+
                   <select
                     required
                     value={departmentId}
                     onChange={(event) => {
                       setDepartmentId(event.target.value);
-                      setAssignedTo("");
+                      setAssignedMemberIds([]);
+                      setAssigneeSearch("");
+                      setShowAssigneePicker(false);
                     }}
                     className={inputClass}
                   >
                     <option value="">Select department</option>
+
                     {departments
                       .filter((department) =>
                         isPlatformSuperAdmin || isOrganisationAdmin
@@ -1189,34 +1525,160 @@ export default function TasksPage() {
 
                 <div>
                   <label className="mb-2 block text-sm font-semibold">
-                    Assign To
+                    Assigned Employees
                   </label>
-                  <select
-                    required
-                    value={assignedTo}
-                    onChange={(event) => setAssignedTo(event.target.value)}
-                    className={inputClass}
-                  >
-                    <option value="">Select employee</option>
-                    {members
-                      .filter(
-                        (member) => member.department_id === departmentId
-                      )
-                      .map((member) => (
-                        <option key={member.id} value={member.id}>
-                          {memberName(member.id)}
-                          {memberDesignation(member.id)
-                            ? ` — ${memberDesignation(member.id)}`
-                            : ""}
-                        </option>
+
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap gap-2">
+                      {assignedMemberIds.map((memberId) => (
+                        <span
+                          key={memberId}
+                          className="inline-flex max-w-full items-center gap-2 rounded-full border border-[var(--ws-border)] bg-[var(--ws-accent-soft)] px-3 py-2 text-xs font-medium"
+                        >
+                          <span className="max-w-[180px] truncate">
+                            {memberName(memberId)}
+                          </span>
+                          <button
+                            type="button"
+                            aria-label={`Remove ${memberName(memberId)}`}
+                            onClick={() =>
+                              setAssignedMemberIds((current) =>
+                                current.filter((id) => id !== memberId)
+                              )
+                            }
+                            className="rounded-full px-1 font-bold text-red-600 hover:bg-red-100"
+                          >
+                            ×
+                          </button>
+                        </span>
                       ))}
-                  </select>
+
+                      {assignedMemberIds.length === 0 && (
+                        <p className="text-xs text-[var(--ws-muted)]">
+                          No employees added yet.
+                        </p>
+                      )}
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={!departmentId}
+                      onClick={() => {
+                        setAssigneeSearch("");
+                        setShowAssigneePicker((open) => !open);
+                      }}
+                      className="flex w-full items-center justify-center gap-2 rounded-xl border border-dashed border-[var(--ws-accent)] px-4 py-3 text-sm font-semibold text-[var(--ws-accent)] transition hover:bg-[var(--ws-accent-soft)] disabled:cursor-not-allowed disabled:opacity-40"
+                    >
+                      <span className="text-lg leading-none">+</span>
+                      Add Employee
+                    </button>
+
+                    {showAssigneePicker && (
+                      <div className="rounded-xl border border-[var(--ws-border)] p-3">
+                        <input
+                          autoFocus
+                          value={assigneeSearch}
+                          onChange={(event) =>
+                            setAssigneeSearch(event.target.value)
+                          }
+                          placeholder="Search employees by name or designation..."
+                          className={inputClass}
+                        />
+
+                        <div className="mt-3 max-h-52 space-y-1 overflow-y-auto">
+                          {members
+                            .filter((member) => {
+                              if (member.department_id !== departmentId) {
+                                return false;
+                              }
+
+                              if (assignedMemberIds.includes(member.id)) {
+                                return false;
+                              }
+
+                              const query = assigneeSearch.trim().toLowerCase();
+
+                              if (!query) return true;
+
+                              return `${memberName(member.id)} ${memberDesignation(member.id)}`
+                                .toLowerCase()
+                                .includes(query);
+                            })
+                            .sort((a, b) =>
+                              memberName(a.id).localeCompare(memberName(b.id))
+                            )
+                            .map((member) => (
+                              <button
+                                key={member.id}
+                                type="button"
+                                onClick={() => {
+                                  setAssignedMemberIds((current) =>
+                                    current.includes(member.id)
+                                      ? current
+                                      : [...current, member.id]
+                                  );
+                                  setAssigneeSearch("");
+                                }}
+                                className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left hover:bg-black/5"
+                              >
+                                <span className="min-w-0">
+                                  <span className="block truncate text-sm font-medium">
+                                    {memberName(member.id)}
+                                  </span>
+                                  <span className="block truncate text-xs capitalize text-[var(--ws-muted)]">
+                                    {memberDesignation(member.id)}
+                                  </span>
+                                </span>
+                                <span className="ml-3 text-lg font-semibold text-[var(--ws-accent)]">
+                                  +
+                                </span>
+                              </button>
+                            ))}
+
+                          {members.filter((member) => {
+                            if (member.department_id !== departmentId) {
+                              return false;
+                            }
+
+                            if (assignedMemberIds.includes(member.id)) {
+                              return false;
+                            }
+
+                            const query = assigneeSearch.trim().toLowerCase();
+
+                            return (
+                              !query ||
+                              `${memberName(member.id)} ${memberDesignation(member.id)}`
+                                .toLowerCase()
+                                .includes(query)
+                            );
+                          }).length === 0 && (
+                            <p className="px-3 py-4 text-center text-xs text-[var(--ws-muted)]">
+                              {members.some(
+                                (member) =>
+                                  member.department_id === departmentId
+                              )
+                                ? "No matching employees available."
+                                : "No active employees in this department."}
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                    )}
+
+                    <p className="text-xs text-[var(--ws-muted)]">
+                      {assignedMemberIds.length} employee(s) selected. Only
+                      active employees in the selected department can be
+                      assigned.
+                    </p>
+                  </div>
                 </div>
 
                 <div>
                   <label className="mb-2 block text-sm font-semibold">
                     Priority
                   </label>
+
                   <select
                     value={priority}
                     onChange={(event) =>
@@ -1236,6 +1698,7 @@ export default function TasksPage() {
                   <label className="mb-2 block text-sm font-semibold">
                     Due Date
                   </label>
+
                   <input
                     type="date"
                     value={dueDate}
@@ -1251,11 +1714,13 @@ export default function TasksPage() {
                 </label>
 
                 <div className="grid gap-3 sm:grid-cols-2">
-                  <label className={`cursor-pointer rounded-xl border p-4 ${
-                    visibility === "public"
-                      ? "border-[var(--ws-accent)] bg-[var(--ws-accent-soft)]"
-                      : "border-[var(--ws-border)]"
-                  }`}>
+                  <label
+                    className={`cursor-pointer rounded-xl border p-4 ${
+                      visibility === "public"
+                        ? "border-[var(--ws-accent)] bg-[var(--ws-accent-soft)]"
+                        : "border-[var(--ws-border)]"
+                    }`}
+                  >
                     <input
                       type="radio"
                       name="visibility"
@@ -1264,17 +1729,21 @@ export default function TasksPage() {
                       onChange={() => setVisibility("public")}
                       className="mr-2 accent-green-600"
                     />
+
                     <span className="font-semibold">Public</span>
+
                     <p className="mt-2 text-xs text-[var(--ws-muted)]">
                       Visible to permitted members of the task department.
                     </p>
                   </label>
 
-                  <label className={`cursor-pointer rounded-xl border p-4 ${
-                    visibility === "private"
-                      ? "border-[var(--ws-accent)] bg-[var(--ws-accent-soft)]"
-                      : "border-[var(--ws-border)]"
-                  }`}>
+                  <label
+                    className={`cursor-pointer rounded-xl border p-4 ${
+                      visibility === "private"
+                        ? "border-[var(--ws-accent)] bg-[var(--ws-accent-soft)]"
+                        : "border-[var(--ws-border)]"
+                    }`}
+                  >
                     <input
                       type="radio"
                       name="visibility"
@@ -1283,9 +1752,11 @@ export default function TasksPage() {
                       onChange={() => setVisibility("private")}
                       className="mr-2 accent-green-600"
                     />
+
                     <span className="font-semibold">Private</span>
+
                     <p className="mt-2 text-xs text-[var(--ws-muted)]">
-                      Visible only to the assigned employee and authorised supervisors.
+                      Visible only to assigned employees and authorised supervisors.
                     </p>
                   </label>
                 </div>
@@ -1317,13 +1788,13 @@ export default function TasksPage() {
 
       {selectedTask && (
         <div className="fixed inset-0 z-[70] flex items-center justify-center overflow-y-auto bg-black/60 p-4">
-          <div className="my-8 w-full max-w-xl rounded-2xl border border-[var(--ws-border)] bg-[var(--ws-surface)] p-6 shadow-2xl md:p-8">
-
+          <div className="my-8 w-full max-w-2xl rounded-2xl border border-[var(--ws-border)] bg-[var(--ws-surface)] p-6 shadow-2xl md:p-8">
             <div className="flex items-start justify-between">
               <div>
                 <p className="text-xs font-semibold uppercase tracking-wider text-[var(--ws-muted)]">
                   Task Details
                 </p>
+
                 <h2 className="mt-2 text-xl font-bold">
                   {selectedTask.title}
                 </h2>
@@ -1331,7 +1802,11 @@ export default function TasksPage() {
 
               <button
                 type="button"
-                onClick={() => setSelectedTask(null)}
+                onClick={() => {
+                  setSelectedTask(null);
+                  setShowExistingAssigneePicker(false);
+                  setExistingAssigneeSearch("");
+                }}
                 className="text-2xl text-[var(--ws-muted)]"
               >
                 ×
@@ -1339,9 +1814,11 @@ export default function TasksPage() {
             </div>
 
             <div className="mt-6 space-y-5">
-
               <div>
-                <p className="text-xs text-[var(--ws-muted)]">Description</p>
+                <p className="text-xs text-[var(--ws-muted)]">
+                  Description
+                </p>
+
                 <p className="mt-2 whitespace-pre-wrap text-sm">
                   {selectedTask.description || "No description provided."}
                 </p>
@@ -1349,86 +1826,250 @@ export default function TasksPage() {
 
               <div className="grid grid-cols-2 gap-4">
                 <div>
-                  <p className="text-xs text-[var(--ws-muted)]">Department</p>
+                  <p className="text-xs text-[var(--ws-muted)]">
+                    Department
+                  </p>
+
                   <p className="mt-1 text-sm font-semibold">
                     {departmentName(selectedTask.department_id)}
                   </p>
                 </div>
 
                 <div>
-                  <p className="text-xs text-[var(--ws-muted)]">Assigned To</p>
-                  <p className="mt-1 text-sm font-semibold">
-                    {memberName(selectedTask.assigned_to_member_id)}
+                  <p className="text-xs text-[var(--ws-muted)]">
+                    Overall Status
                   </p>
+
+                  <span
+                    className={`mt-1 inline-flex rounded-full px-3 py-1 text-xs font-semibold ${statusStyle(overallTaskStatus(selectedTask))}`}
+                  >
+                    {statusLabel(overallTaskStatus(selectedTask))}
+                  </span>
+                </div>
+
+                <div className="col-span-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <p className="text-xs text-[var(--ws-muted)]">
+                      Assigned Employees & Individual Progress
+                    </p>
+
+                    {(isPlatformSuperAdmin ||
+                      isOrganisationAdmin ||
+                      isDepartmentHead(selectedTask.department_id || "")) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setExistingAssigneeSearch("");
+                          setShowExistingAssigneePicker((value) => !value);
+                        }}
+                        className="rounded-lg border border-[var(--ws-accent)] px-3 py-2 text-xs font-semibold text-[var(--ws-accent)]"
+                      >
+                        + Add Employee
+                      </button>
+                    )}
+                  </div>
+
+                  {showExistingAssigneePicker && (
+                    <div className="mt-3 rounded-xl border border-[var(--ws-border)] p-3">
+                      <input
+                        value={existingAssigneeSearch}
+                        onChange={(event) =>
+                          setExistingAssigneeSearch(event.target.value)
+                        }
+                        placeholder="Search department employees..."
+                        className={inputClass}
+                      />
+
+                      <div className="mt-2 max-h-44 space-y-1 overflow-y-auto">
+                        {members
+                          .filter(
+                            (member) =>
+                              member.department_id ===
+                                selectedTask.department_id &&
+                              !assigneesForTask(selectedTask.id).some(
+                                (assignment) =>
+                                  assignment.member_id === member.id
+                              ) &&
+                              `${memberName(member.id)} ${memberDesignation(member.id)}`
+                                .toLowerCase()
+                                .includes(
+                                  existingAssigneeSearch.trim().toLowerCase()
+                                )
+                          )
+                          .map((member) => (
+                            <button
+                              key={member.id}
+                              type="button"
+                              disabled={saving}
+                              onClick={() =>
+                                addEmployeesToExistingTask(selectedTask, [
+                                  member.id,
+                                ])
+                              }
+                              className="flex w-full items-center justify-between rounded-lg px-3 py-2 text-left text-sm hover:bg-black/5 disabled:opacity-50"
+                            >
+                              <span>
+                                {memberName(member.id)}{" "}
+                                <span className="text-xs text-[var(--ws-muted)]">
+                                  {memberDesignation(member.id)}
+                                </span>
+                              </span>
+                              <span className="font-bold text-[var(--ws-accent)]">
+                                +
+                              </span>
+                            </button>
+                          ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div className="mt-3 space-y-3">
+                    {assigneesForTask(selectedTask.id).map((assignment) => {
+                      const isOwnAssignment =
+                        assignment.member_id === myMemberId;
+
+                      const isSupervisor =
+                        isPlatformSuperAdmin ||
+                        isOrganisationAdmin ||
+                        isDepartmentHead(
+                          selectedTask.department_id || ""
+                        );
+
+                      const canEditThis =
+                        isSupervisor || isOwnAssignment;
+
+                      return (
+                        <div
+                          key={assignment.id}
+                          className="flex flex-col gap-2 rounded-xl border border-[var(--ws-border)] p-3 sm:flex-row sm:items-center sm:justify-between"
+                        >
+                          <div>
+                            <p className="text-sm font-semibold">
+                              {memberName(assignment.member_id)}
+                            </p>
+
+                            <p className="text-xs capitalize text-[var(--ws-muted)]">
+                              {memberDesignation(assignment.member_id)}
+                            </p>
+                          </div>
+
+                          {canEditThis ? (
+                            <select
+                              aria-label={`Progress for ${memberName(assignment.member_id)}`}
+                              value={assignment.status}
+                              disabled={saving}
+                              onChange={(event) =>
+                                updateStatus(
+                                  selectedTask,
+                                  assignment.member_id,
+                                  event.target.value
+                                )
+                              }
+                              className={`${inputClass} sm:max-w-48`}
+                            >
+                              {STATUSES.filter(
+                                (item) =>
+                                  isSupervisor ||
+                                  ["todo", "in_progress", "review"].includes(
+                                    item.value
+                                  )
+                              ).map((item) => (
+                                <option
+                                  key={item.value}
+                                  value={item.value}
+                                >
+                                  {item.value === "review"
+                                    ? "Submit for Review"
+                                    : item.label}
+                                </option>
+                              ))}
+                            </select>
+                          ) : (
+                            <span
+                              className={`rounded-full px-3 py-1.5 text-xs font-semibold ${statusStyle(assignment.status)}`}
+                            >
+                              {statusLabel(assignment.status)}
+                            </span>
+                          )}
+                        </div>
+                      );
+                    })}
+
+                    {assigneesForTask(selectedTask.id).length === 0 && (
+                      <p className="text-sm text-[var(--ws-muted)]">
+                        {memberName(selectedTask.assigned_to_member_id)}
+                      </p>
+                    )}
+                  </div>
                 </div>
 
                 <div>
-                  <p className="text-xs text-[var(--ws-muted)]">Priority</p>
-                  <p className={`mt-1 text-sm font-semibold ${priorityStyle(selectedTask.priority)}`}>
+                  <p className="text-xs text-[var(--ws-muted)]">
+                    Priority
+                  </p>
+
+                  <p
+                    className={`mt-1 text-sm font-semibold ${priorityStyle(selectedTask.priority)}`}
+                  >
                     {priorityLabel(selectedTask.priority)}
                   </p>
                 </div>
 
                 <div>
-                  <p className="text-xs text-[var(--ws-muted)]">Deadline</p>
+                  <p className="text-xs text-[var(--ws-muted)]">
+                    Deadline
+                  </p>
+
                   <p className="mt-1 text-sm font-semibold">
                     {formatDate(selectedTask.due_date)}
                   </p>
                 </div>
 
                 <div>
-                  <p className="text-xs text-[var(--ws-muted)]">Visibility</p>
+                  <p className="text-xs text-[var(--ws-muted)]">
+                    Visibility
+                  </p>
+
                   <p className="mt-1 text-sm font-semibold capitalize">
                     {selectedTask.visibility}
                   </p>
                 </div>
 
                 <div>
-                  <p className="text-xs text-[var(--ws-muted)]">Status</p>
-                  <span className={`mt-1 inline-flex rounded-full px-3 py-1 text-xs font-semibold ${statusStyle(selectedTask.status)}`}>
-                    {statusLabel(selectedTask.status)}
-                  </span>
+                  <p className="text-xs text-[var(--ws-muted)]">
+                    Number Assigned
+                  </p>
+
+                  <p className="mt-1 text-sm font-semibold">
+                    {assigneesForTask(selectedTask.id).length ||
+                      (selectedTask.assigned_to_member_id ? 1 : 0)}
+                  </p>
                 </div>
               </div>
 
-              {canUpdateTask(selectedTask) &&
-                !["completed", "cancelled"].includes(selectedTask.status) && (
-                <div className="border-t border-[var(--ws-border)] pt-5">
-                  <label className="mb-2 block text-sm font-semibold">
-                    Update Your Task Status
-                  </label>
+              {/* TASK ATTACHMENTS, MEMO DRAFT AND CIRCULAR DRAFT */}
 
-                  <select
-                    value={selectedTask.status}
-                    disabled={saving}
-                    onChange={(event) =>
-                      updateStatus(selectedTask, event.target.value)
-                    }
-                    className={inputClass}
-                  >
-                    {STATUSES
-                      .filter((item) =>
-                        isPlatformSuperAdmin ||
-                        ["todo", "in_progress", "review"].includes(item.value)
-                      )
-                      .map((item) => (
-                        <option key={item.value} value={item.value}>
-                          {item.value === "review" ? "Submit for Review" : item.label}
-                        </option>
-                      ))}
-                  </select>
-
-                  <p className="mt-2 text-xs text-[var(--ws-muted)]">
-                    {isPlatformSuperAdmin
-                      ? "Platform Super Admin can administer every task status."
-                      : "Submit completed work for supervisory review. Official approval will be implemented in the next stage."}
-                  </p>
-                </div>
-              )}
+              <TaskExtras
+                taskId={selectedTask.id}
+                organisationId={organisationId}
+                memberId={myMemberId}
+                departmentId={selectedTask.department_id}
+                taskTitle={selectedTask.title}
+                taskDescription={selectedTask.description}
+                canManageCirculars={
+                  isPlatformSuperAdmin ||
+                  isOrganisationAdmin ||
+                  isDepartmentHead(selectedTask.department_id || "")
+                }
+              />
 
               <button
                 type="button"
-                onClick={() => setSelectedTask(null)}
+                onClick={() => {
+                  setSelectedTask(null);
+                  setShowExistingAssigneePicker(false);
+                  setExistingAssigneeSearch("");
+                }}
                 className="w-full rounded-xl border border-[var(--ws-border)] px-5 py-3 text-sm font-semibold"
               >
                 Close

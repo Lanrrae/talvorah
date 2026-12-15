@@ -1,21 +1,34 @@
 import { NextRequest, NextResponse } from "next/server";
 import { cookies } from "next/headers";
 import { createClient } from "@/utils/supabase/server";
+import { createAdminClient } from "@/utils/supabase/admin";
+
+const MESSAGE_FIELDS =
+  "id, conversation_id, sender_member_id, reply_to_message_id, message_body, message_type, created_at, edited_at, deleted_at";
+
+async function getAuthenticatedUser(
+  supabase: ReturnType<typeof createClient>
+) {
+  const {
+    data: { user },
+    error,
+  } = await supabase.auth.getUser();
+
+  if (error || !user) return null;
+  return user;
+}
 
 async function getAuthenticatedMember(
   supabase: ReturnType<typeof createClient>,
   organisationId: string
 ) {
-  const {
-    data: { user },
-    error: authError,
-  } = await supabase.auth.getUser();
+  const user = await getAuthenticatedUser(supabase);
 
-  if (authError || !user) {
-    return { user: null, membership: null };
+  if (!user) {
+    return { user: null, membership: null, error: null };
   }
 
-  const { data: membership } = await supabase
+  const { data: membership, error } = await supabase
     .from("organisation_members")
     .select("id")
     .eq("organisation_id", organisationId)
@@ -23,7 +36,145 @@ async function getAuthenticatedMember(
     .eq("status", "active")
     .maybeSingle();
 
-  return { user, membership };
+  return { user, membership, error };
+}
+
+async function getSuperAdminAccess(
+  supabase: ReturnType<typeof createClient>
+) {
+  const { data, error } = await supabase.rpc("is_platform_super_admin");
+
+  if (error) {
+    console.error("Platform Super Admin verification failed:", error);
+    return false;
+  }
+
+  return data === true;
+}
+
+async function getAdminWorkspace(
+  organisationId: string,
+  conversationId: string | null
+) {
+  const admin = createAdminClient();
+
+  const { data: members, error: membersError } = await admin
+    .from("organisation_members")
+    .select("id, user_id, role")
+    .eq("organisation_id", organisationId)
+    .eq("status", "active")
+    .order("joined_at", { ascending: true });
+
+  if (membersError) throw membersError;
+
+  const userIds = [...new Set((members || []).map((member) => member.user_id))];
+
+  let profiles: Record<string, unknown>[] = [];
+
+  if (userIds.length) {
+    const { data, error } = await admin
+      .from("profiles")
+      .select("*")
+      .in("id", userIds);
+
+    if (error) throw error;
+    profiles = (data || []) as Record<string, unknown>[];
+  }
+
+  if (conversationId) {
+    const { data: conversation, error: conversationError } = await admin
+      .from("chat_conversations")
+      .select("id")
+      .eq("id", conversationId)
+      .eq("organisation_id", organisationId)
+      .maybeSingle();
+
+    if (conversationError) throw conversationError;
+
+    if (!conversation) {
+      return {
+        messages: [],
+        members: members || [],
+        profiles,
+        readOnly: true,
+      };
+    }
+
+    const { data: messages, error: messagesError } = await admin
+      .from("chat_messages")
+      .select(MESSAGE_FIELDS)
+      .eq("organisation_id", organisationId)
+      .eq("conversation_id", conversationId)
+      .order("created_at", { ascending: true });
+
+    if (messagesError) throw messagesError;
+
+    return {
+      messages: messages || [],
+      members: members || [],
+      profiles,
+      readOnly: true,
+    };
+  }
+
+  const { data: conversations, error: conversationsError } = await admin
+    .from("chat_conversations")
+    .select("*")
+    .eq("organisation_id", organisationId)
+    .order("last_message_at", {
+      ascending: false,
+      nullsFirst: false,
+    });
+
+  if (conversationsError) throw conversationsError;
+
+  const conversationIds = (conversations || []).map((item) => item.id);
+
+  let messages: {
+    id: string;
+    conversation_id: string;
+    sender_member_id: string;
+    reply_to_message_id: string | null;
+    message_body: string;
+    message_type: string;
+    created_at: string;
+    edited_at?: string | null;
+    deleted_at?: string | null;
+  }[] = [];
+
+  if (conversationIds.length) {
+    const { data, error } = await admin
+      .from("chat_messages")
+      .select(MESSAGE_FIELDS)
+      .eq("organisation_id", organisationId)
+      .in("conversation_id", conversationIds)
+      .is("deleted_at", null)
+      .order("created_at", { ascending: false })
+      .limit(1000);
+
+    if (error) throw error;
+    messages = data || [];
+  }
+
+  const latestMessages = new Map<string, (typeof messages)[number]>();
+
+  for (const item of messages) {
+    if (!latestMessages.has(item.conversation_id)) {
+      latestMessages.set(item.conversation_id, item);
+    }
+  }
+
+  const result = (conversations || []).map((conversation) => ({
+    ...conversation,
+    latestMessage: latestMessages.get(conversation.id) || null,
+  }));
+
+  return {
+    conversations: result,
+    members: members || [],
+    profiles,
+    readOnly: true,
+  };
 }
 
 export async function GET(request: NextRequest) {
@@ -43,27 +194,49 @@ export async function GET(request: NextRequest) {
       );
     }
 
-    const { user, membership } = await getAuthenticatedMember(
-      supabase,
-      organisationId
-    );
+    const { user, membership, error: membershipError } =
+      await getAuthenticatedMember(supabase, organisationId);
 
-    if (!user || !membership) {
+    if (!user) {
       return NextResponse.json(
-        { error: "You are not an active member of this organisation." },
-        { status: 403 }
+        { error: "Please sign in to access messages." },
+        { status: 401 }
       );
     }
 
-    // Load messages for one conversation.
+    if (membershipError) throw membershipError;
+
+    // Platform Super Admins without organisation membership
+    // receive read-only access through the server-only admin client.
+    if (!membership) {
+      const isSuperAdmin = await getSuperAdminAccess(supabase);
+
+      if (!isSuperAdmin) {
+        return NextResponse.json(
+          { error: "You are not an active member of this organisation." },
+          { status: 403 }
+        );
+      }
+
+      const result = await getAdminWorkspace(
+        organisationId,
+        conversationId
+      );
+
+      return NextResponse.json(result);
+    }
+
+    // Normal organisation members retain participant-only access.
     if (conversationId) {
-      const { data: participant } = await supabase
+      const { data: participant, error: participantError } = await supabase
         .from("chat_participants")
         .select("id")
         .eq("organisation_id", organisationId)
         .eq("conversation_id", conversationId)
         .eq("member_id", membership.id)
         .maybeSingle();
+
+      if (participantError) throw participantError;
 
       if (!participant) {
         return NextResponse.json(
@@ -74,9 +247,7 @@ export async function GET(request: NextRequest) {
 
       const { data: messages, error } = await supabase
         .from("chat_messages")
-        .select(
-          "id, conversation_id, sender_member_id, reply_to_message_id, message_body, message_type, created_at, edited_at, deleted_at"
-        )
+        .select(MESSAGE_FIELDS)
         .eq("organisation_id", organisationId)
         .eq("conversation_id", conversationId)
         .order("created_at", { ascending: true });
@@ -86,7 +257,6 @@ export async function GET(request: NextRequest) {
       return NextResponse.json({ messages: messages || [] });
     }
 
-    // Load the current member's conversations.
     const { data: participations, error: participationError } =
       await supabase
         .from("chat_participants")
@@ -172,10 +342,8 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const { user, membership } = await getAuthenticatedMember(
-      supabase,
-      organisationId
-    );
+    const { user, membership, error: membershipError } =
+      await getAuthenticatedMember(supabase, organisationId);
 
     if (!user || !membership) {
       return NextResponse.json(
@@ -183,6 +351,8 @@ export async function POST(request: NextRequest) {
         { status: 403 }
       );
     }
+
+    if (membershipError) throw membershipError;
 
     // SEND MESSAGE
     if (action === "send_message") {
@@ -224,8 +394,6 @@ export async function POST(request: NextRequest) {
         );
       }
 
-      // Verify that the message being replied to belongs
-      // to this same organisation and conversation.
       if (replyToMessageId) {
         const { data: originalMessage, error: replyError } =
           await supabase
@@ -260,7 +428,6 @@ export async function POST(request: NextRequest) {
 
       if (error) throw error;
 
-      // Update the conversation's latest activity timestamp.
       const { error: updateError } = await supabase
         .from("chat_conversations")
         .update({
